@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: aksara-id
+    runtime: node
+    plan: free
+    buildCommand: npm install --include=dev --legacy-peer-deps && npm run build
+    startCommand: ./node_modules/.bin/tsx server.ts
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: SITE_URL
+        sync: false
+      - key: ADMIN_PASSCODE
+        sync: false

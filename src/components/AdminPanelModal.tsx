@@ -1,0 +1,2050 @@
+import { useEffect, useRef, useState } from 'react';
+import {
+  Check,
+  Copy,
+  Download,
+  ExternalLink,
+  ImagePlus,
+  Lock,
+  LogOut,
+  Pencil,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
+import type {
+  AdminReviewEntry,
+  ArtworkVariant,
+  FaqItem,
+  LegalDocs,
+  OrderStatus,
+  Product,
+  SavedOrder,
+  StorefrontPayload,
+  StoreSettings,
+} from '../types';
+import {
+  createCategory,
+  createPortfolioItem,
+  createProduct,
+  deleteCategory,
+  deletePortfolioItem,
+  deleteProduct,
+  deleteProductReview,
+  exportStoreBackup,
+  fetchAdminOrders,
+  fetchAdminReviews,
+  importStoreBackup,
+  isCatalogSeededInFirestore,
+  logoutAdmin,
+  resetCatalog,
+  seedInitialCatalogToFirebase,
+  signInAdminWithGoogle,
+  updateContentDocs,
+  updateOrderStatus,
+  updateProduct,
+  updateProductImage,
+  updateReviewApproval,
+  updateStoreSettings,
+} from '../utils/api';
+import { BOOTSTRAPPED_ADMIN_EMAIL, extractFriendlyError } from '../firebase';
+import { processUploadedImage } from '../utils/imageUpload';
+import {
+  diagnoseImageUrl,
+  normalizeExternalImageUrl,
+  resolveImageUrl,
+} from '../utils/imageUrl';
+import {
+  buildConsultationMessage,
+  buildWhatsAppUrl,
+  formatDisplayPhone,
+  formatRupiah,
+  sanitizePhone,
+} from '../utils/whatsapp';
+import { computeRatingStats, StarRatingDisplay } from './StarRating';
+
+interface AdminPanelModalProps {
+  store: StorefrontPayload;
+  token: string | null;
+  adminEmail?: string | null;
+  onTokenChange: (nextToken: string | null) => void;
+  onStoreChange: (nextStore: StorefrontPayload) => void;
+  onClose: () => void;
+}
+
+type AdminTab =
+  | 'products'
+  | 'categories'
+  | 'portfolio'
+  | 'content'
+  | 'reviews'
+  | 'orders'
+  | 'settings'
+  | 'backup';
+
+const ARTWORK_OPTIONS: { value: ArtworkVariant; label: string }[] = [
+  { value: 'editing', label: 'Naskah & Pena' },
+  { value: 'layout', label: 'Layout Dokumen' },
+  { value: 'journal', label: 'Buku Terbuka' },
+  { value: 'slides', label: 'Slide Presentasi' },
+  { value: 'copywriting', label: 'Artikel Web' },
+  { value: 'infographic', label: 'Infografis Data' },
+  { value: 'cv', label: 'Dokumen CV' },
+  { value: 'proposal', label: 'Proposal Bisnis' },
+  { value: 'template', label: 'Bundel Template' },
+];
+
+const ORDER_STATUSES: OrderStatus[] = [
+  'Dalam Antrian',
+  'Di-ACC',
+  'Diproses',
+  'Selesai',
+  'Dibatalkan',
+  'Baru',
+];
+
+interface ProductDraft {
+  id?: string;
+  name: string;
+  category: string;
+  price: string;
+  unit: string;
+  turnaround: string;
+  revisions: string;
+  shortDescription: string;
+  fullDescription: string;
+  deliverablesText: string;
+  artwork: ArtworkVariant;
+  imageUrl: string;
+  highlight: string;
+  inStock: boolean;
+}
+
+function emptyDraft(defaultCategory: string): ProductDraft {
+  return {
+    name: '',
+    category: defaultCategory || 'Umum',
+    price: '',
+    unit: 'paket',
+    turnaround: '1–2 hari',
+    revisions: 'Gratis 1x revisi',
+    shortDescription: '',
+    fullDescription: '',
+    deliverablesText: '',
+    artwork: 'editing',
+    imageUrl: '',
+    highlight: '',
+    inStock: true,
+  };
+}
+
+function productToDraft(p: Product): ProductDraft {
+  return {
+    id: p.id,
+    name: p.name,
+    category: p.category,
+    price: String(p.price),
+    unit: p.unit,
+    turnaround: p.turnaround,
+    revisions: p.revisions,
+    shortDescription: p.shortDescription,
+    fullDescription: p.fullDescription,
+    deliverablesText: p.deliverables.join('\n'),
+    artwork: p.artwork,
+    imageUrl: p.imageUrl ?? '',
+    highlight: p.highlight ?? '',
+    inStock: p.inStock,
+  };
+}
+
+export function AdminPanelModal({
+  store,
+  token,
+  adminEmail,
+  onTokenChange,
+  onStoreChange,
+  onClose,
+}: AdminPanelModalProps) {
+  const [authError, setAuthError] = useState('');
+  const [authLoading, setAuthLoading] = useState(false);
+  const [seededInCloud, setSeededInCloud] = useState<boolean | null>(
+    isCatalogSeededInFirestore()
+  );
+
+  const [activeTab, setActiveTab] = useState<AdminTab>('products');
+  const [notice, setNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  // Products state
+  const [productSearch, setProductSearch] = useState('');
+  const [editingDraft, setEditingDraft] = useState<ProductDraft | null>(null);
+
+  // Categories state
+  const [newCategoryName, setNewCategoryName] = useState('');
+
+  // Portfolio state
+  const [portoTitle, setPortoTitle] = useState('');
+  const [portoCategory, setPortoCategory] = useState(store.categories[0] || 'Karya');
+  const [portoSummary, setPortoSummary] = useState('');
+  const [portoResult, setPortoResult] = useState('');
+  const [portoArtwork, setPortoArtwork] = useState<ArtworkVariant>('editing');
+  const [portoImage, setPortoImage] = useState('');
+  const portoImageRef = useRef<HTMLInputElement | null>(null);
+
+  // FAQ & Legal CMS state
+  const [faqsDraft, setFaqsDraft] = useState<FaqItem[]>(store.faqs);
+  const [legalDraft, setLegalDraft] = useState<LegalDocs>(store.legal);
+  const [newFaqQ, setNewFaqQ] = useState('');
+  const [newFaqA, setNewFaqA] = useState('');
+
+  // Reviews moderation state
+  const [adminReviews, setAdminReviews] = useState<AdminReviewEntry[]>([]);
+  const [reviewsLoading, setReviewsLoading] = useState(false);
+
+  // Orders state
+  const [orders, setOrders] = useState<SavedOrder[]>([]);
+  const [ordersLoading, setOrdersLoading] = useState(false);
+  const [updatingOrderCode, setUpdatingOrderCode] = useState<string | null>(null);
+  const [orderFeedback, setOrderFeedback] = useState<{
+    type: 'ok' | 'err';
+    text: string;
+  } | null>(null);
+
+  // Settings state
+  const [settingsDraft, setSettingsDraft] = useState<StoreSettings>(store.settings);
+
+  // File refs
+  const importInputRef = useRef<HTMLInputElement | null>(null);
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const quickPhotoInputRef = useRef<HTMLInputElement | null>(null);
+  const [quickPhotoTargetId, setQuickPhotoTargetId] = useState<string | null>(null);
+
+  useEffect(() => {
+    setSettingsDraft(store.settings);
+  }, [store.settings]);
+
+  useEffect(() => {
+    setFaqsDraft(store.faqs);
+    setLegalDraft(store.legal);
+  }, [store.faqs, store.legal]);
+
+  useEffect(() => {
+    setSeededInCloud(isCatalogSeededInFirestore());
+  }, [store.products.length, token]);
+
+  useEffect(() => {
+    if (!token || activeTab !== 'orders') return;
+    let active = true;
+    setOrdersLoading(true);
+    fetchAdminOrders(token)
+      .then((res) => {
+        if (active) setOrders(res.orders);
+      })
+      .catch((err: unknown) => {
+        if (active) {
+          showNotice('err', extractFriendlyError(err, 'Gagal memuat pesanan.'));
+        }
+      })
+      .finally(() => {
+        if (active) setOrdersLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [token, activeTab]);
+
+  useEffect(() => {
+    if (!token || activeTab !== 'reviews') return;
+    let active = true;
+    setReviewsLoading(true);
+    fetchAdminReviews(token)
+      .then((res) => {
+        if (active) setAdminReviews(res.reviews);
+      })
+      .catch((err: unknown) => {
+        if (active) {
+          showNotice('err', extractFriendlyError(err, 'Gagal memuat ulasan.'));
+        }
+      })
+      .finally(() => {
+        if (active) setReviewsLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [token, activeTab]);
+
+  const showNotice = (type: 'ok' | 'err', text: string) => {
+    setNotice({ type, text });
+    window.setTimeout(() => {
+      setNotice((curr) => (curr?.text === text ? null : curr));
+    }, 3500);
+  };
+
+  const readValidatedImage = async (
+    file: File | undefined,
+    onLoaded: (dataUrl: string) => void
+  ) => {
+    if (!file) return;
+    try {
+      const processed = await processUploadedImage(file);
+      onLoaded(processed);
+    } catch (err) {
+      showNotice(
+        'err',
+        err instanceof Error ? err.message : 'Pilih file gambar PNG, JPG, WebP, atau GIF.'
+      );
+    }
+  };
+
+  const handleGoogleSignIn = async () => {
+    setAuthError('');
+    setAuthLoading(true);
+    try {
+      const user = await signInAdminWithGoogle();
+      onTokenChange(user.uid);
+      showNotice('ok', `Berhasil masuk sebagai ${user.email || 'Admin'}.`);
+    } catch (err: unknown) {
+      setAuthError(
+        extractFriendlyError(
+          err,
+          'Gagal masuk dengan Google. Pastikan pop-up diizinkan dan domain sudah terdaftar di Firebase.'
+        )
+      );
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleSeedToFirebase = async () => {
+    setBusy(true);
+    try {
+      const next = await seedInitialCatalogToFirebase(store);
+      onStoreChange(next);
+      setSeededInCloud(true);
+      showNotice('ok', 'Seluruh katalog & pengaturan berhasil dipublikasikan ke Firebase.');
+    } catch (err: unknown) {
+      showNotice('err', extractFriendlyError(err, 'Gagal menyinkronkan katalog ke Firebase.'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    if (token) {
+      try {
+        await logoutAdmin(token);
+      } catch {
+        // Ignore network errors on logout
+      }
+    }
+    onTokenChange(null);
+    setOrders([]);
+    setAdminReviews([]);
+  };
+
+  const handleSaveProduct = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!token || !editingDraft) return;
+    const priceNum = Number(editingDraft.price.replace(/\D/g, ''));
+    if (!editingDraft.name.trim() || !Number.isFinite(priceNum) || priceNum < 0) {
+      showNotice('err', 'Nama produk dan harga yang valid wajib diisi.');
+      return;
+    }
+    const payload: Omit<Product, 'id'> = {
+      name: editingDraft.name.trim(),
+      category: editingDraft.category.trim() || store.categories[0] || 'Umum',
+      price: priceNum,
+      unit: editingDraft.unit.trim() || 'paket',
+      turnaround: editingDraft.turnaround.trim() || '1–2 hari',
+      revisions: editingDraft.revisions.trim() || 'Gratis 1x revisi',
+      shortDescription: editingDraft.shortDescription.trim(),
+      fullDescription: editingDraft.fullDescription.trim(),
+      deliverables: editingDraft.deliverablesText
+        .split('\n')
+        .map((line) => line.trim())
+        .filter(Boolean),
+      artwork: editingDraft.artwork,
+      ...(editingDraft.imageUrl.trim()
+        ? { imageUrl: normalizeExternalImageUrl(editingDraft.imageUrl) }
+        : {}),
+      ...(editingDraft.highlight.trim() ? { highlight: editingDraft.highlight.trim() } : {}),
+      inStock: editingDraft.inStock,
+    };
+
+    setBusy(true);
+    try {
+      const next = editingDraft.id
+        ? await updateProduct(token, editingDraft.id, payload)
+        : await createProduct(token, payload);
+      onStoreChange(next);
+      setEditingDraft(null);
+      showNotice(
+        'ok',
+        editingDraft.id
+          ? 'Perubahan produk disimpan ke server.'
+          : 'Produk baru berhasil ditambahkan.'
+      );
+    } catch (err: unknown) {
+      showNotice('err', extractFriendlyError(err, 'Gagal menyimpan produk.'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleQuickPhotoUpload = (file: File | undefined) => {
+    if (!token || !quickPhotoTargetId) return;
+    const targetId = quickPhotoTargetId;
+    readValidatedImage(file, async (dataUrl) => {
+      setBusy(true);
+      try {
+        const next = await updateProductImage(token, targetId, dataUrl);
+        onStoreChange(next);
+        showNotice('ok', 'Foto katalog berhasil diperbarui.');
+      } catch (err: unknown) {
+        showNotice('err', extractFriendlyError(err, 'Gagal memperbarui foto.'));
+      } finally {
+        setBusy(false);
+        setQuickPhotoTargetId(null);
+        if (quickPhotoInputRef.current) quickPhotoInputRef.current.value = '';
+      }
+    });
+  };
+
+  const handleDeleteProduct = async (product: Product) => {
+    if (!token) return;
+    setBusy(true);
+    try {
+      const next = await deleteProduct(token, product.id);
+      onStoreChange(next);
+      showNotice('ok', `"${product.name}" dihapus dari katalog.`);
+    } catch (err: unknown) {
+      showNotice('err', extractFriendlyError(err, 'Gagal menghapus produk.'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleAddCategory = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!token || !newCategoryName.trim()) return;
+    setBusy(true);
+    try {
+      const next = await createCategory(token, newCategoryName.trim());
+      onStoreChange(next);
+      setNewCategoryName('');
+      showNotice('ok', 'Kategori baru berhasil ditambahkan.');
+    } catch (err: unknown) {
+      showNotice('err', extractFriendlyError(err, 'Gagal menambah kategori.'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRemoveCategory = async (cat: string) => {
+    if (!token) return;
+    setBusy(true);
+    try {
+      const next = await deleteCategory(token, cat);
+      onStoreChange(next);
+      showNotice('ok', `Kategori "${cat}" dihapus.`);
+    } catch (err: unknown) {
+      showNotice('err', extractFriendlyError(err, 'Gagal menghapus kategori.'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleAddPortfolio = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!token || !portoTitle.trim() || !portoSummary.trim()) {
+      showNotice('err', 'Judul dan ringkasan portofolio wajib diisi.');
+      return;
+    }
+    setBusy(true);
+    try {
+      const next = await createPortfolioItem(token, {
+        title: portoTitle.trim(),
+        category: portoCategory.trim() || store.categories[0] || 'Karya',
+        summary: portoSummary.trim(),
+        resultNote: portoResult.trim(),
+        artwork: portoArtwork,
+        ...(portoImage ? { imageUrl: portoImage } : {}),
+      });
+      onStoreChange(next);
+      setPortoTitle('');
+      setPortoSummary('');
+      setPortoResult('');
+      setPortoImage('');
+      if (portoImageRef.current) portoImageRef.current.value = '';
+      showNotice('ok', 'Item portofolio berhasil ditambahkan.');
+    } catch (err: unknown) {
+      showNotice('err', extractFriendlyError(err, 'Gagal menambah portofolio.'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeletePortfolio = async (id: string) => {
+    if (!token) return;
+    setBusy(true);
+    try {
+      const next = await deletePortfolioItem(token, id);
+      onStoreChange(next);
+      showNotice('ok', 'Item portofolio dihapus.');
+    } catch (err: unknown) {
+      showNotice('err', extractFriendlyError(err, 'Gagal menghapus portofolio.'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSaveContent = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!token) return;
+    setBusy(true);
+    try {
+      const next = await updateContentDocs(token, {
+        faqs: faqsDraft,
+        legal: legalDraft,
+      });
+      onStoreChange(next);
+      showNotice('ok', 'FAQ & dokumen kebijakan resmi berhasil disimpan.');
+    } catch (err: unknown) {
+      showNotice('err', extractFriendlyError(err, 'Gagal menyimpan konten.'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleAddFaqItem = () => {
+    if (!newFaqQ.trim() || !newFaqA.trim()) return;
+    setFaqsDraft((prev) => [
+      ...prev,
+      {
+        id: `faq-${Date.now().toString(36)}`,
+        question: newFaqQ.trim(),
+        answer: newFaqA.trim(),
+      },
+    ]);
+    setNewFaqQ('');
+    setNewFaqA('');
+  };
+
+  const handleToggleReviewApproval = async (
+    productId: string,
+    reviewId: string,
+    approved: boolean
+  ) => {
+    if (!token) return;
+    setBusy(true);
+    try {
+      const res = await updateReviewApproval(token, productId, reviewId, approved);
+      setAdminReviews(res.reviews);
+      onStoreChange(res.store);
+      showNotice('ok', approved ? 'Ulasan disetujui dan tayang publik.' : 'Ulasan disembunyikan.');
+    } catch (err: unknown) {
+      showNotice('err', extractFriendlyError(err, 'Gagal memperbarui ulasan.'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteReview = async (productId: string, reviewId: string) => {
+    if (!token) return;
+    setBusy(true);
+    try {
+      const res = await deleteProductReview(token, productId, reviewId);
+      setAdminReviews(res.reviews);
+      onStoreChange(res.store);
+      showNotice('ok', 'Ulasan berhasil dihapus.');
+    } catch (err: unknown) {
+      showNotice('err', extractFriendlyError(err, 'Gagal menghapus ulasan.'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRefreshOrders = async () => {
+    if (!token) return;
+    setOrdersLoading(true);
+    setOrderFeedback(null);
+    try {
+      const res = await fetchAdminOrders(token);
+      setOrders(res.orders);
+    } catch (err: unknown) {
+      const msg = extractFriendlyError(err, 'Gagal memuat pesanan.');
+      setOrderFeedback({ type: 'err', text: msg });
+      showNotice('err', msg);
+    } finally {
+      setOrdersLoading(false);
+    }
+  };
+
+  const handleOrderStatusChange = async (code: string, status: OrderStatus) => {
+    if (!token) return;
+    setUpdatingOrderCode(code);
+    setOrderFeedback(null);
+    try {
+      const res = await updateOrderStatus(token, code, status);
+      setOrders(res.orders);
+      const okMsg =
+        status === 'Di-ACC'
+          ? `Pesanan ${code} berhasil di-ACC!`
+          : `Status pesanan ${code} diperbarui menjadi ${status}.`;
+      setOrderFeedback({ type: 'ok', text: okMsg });
+      showNotice('ok', okMsg);
+    } catch (err: unknown) {
+      const errMsg = extractFriendlyError(err, 'Gagal mengonfirmasi pesanan.');
+      setOrderFeedback({ type: 'err', text: errMsg });
+      showNotice('err', errMsg);
+    } finally {
+      setUpdatingOrderCode(null);
+    }
+  };
+
+  const handleSaveSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!token) return;
+    setBusy(true);
+    try {
+      const next = await updateStoreSettings(token, {
+        ...settingsDraft,
+        whatsappNumber: sanitizePhone(settingsDraft.whatsappNumber),
+      });
+      onStoreChange(next);
+      showNotice('ok', 'Pengaturan toko, kontak resmi & WhatsApp tersimpan.');
+    } catch (err: unknown) {
+      showNotice('err', extractFriendlyError(err, 'Gagal menyimpan pengaturan.'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleResetCatalog = async () => {
+    if (!token) return;
+    setBusy(true);
+    try {
+      const next = await resetCatalog(token);
+      onStoreChange(next);
+      showNotice('ok', 'Katalog & konten dikembalikan ke pengaturan default.');
+    } catch (err: unknown) {
+      showNotice('err', extractFriendlyError(err, 'Gagal mereset katalog.'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleExport = async () => {
+    if (!token) return;
+    try {
+      const blob = await exportStoreBackup(token);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'aksara-store-backup.json';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      showNotice('ok', 'File backup katalog berhasil diunduh.');
+    } catch (err: unknown) {
+      showNotice('err', extractFriendlyError(err, 'Gagal mengekspor backup.'));
+    }
+  };
+
+  const handleImportFile = async (file: File | undefined) => {
+    if (!file || !token) return;
+    setBusy(true);
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as unknown;
+      const next = await importStoreBackup(token, parsed);
+      onStoreChange(next);
+      showNotice('ok', 'Backup katalog berhasil dipulihkan ke server.');
+    } catch (err: unknown) {
+      showNotice('err', extractFriendlyError(err, 'File backup JSON tidak valid.'));
+    } finally {
+      setBusy(false);
+      if (importInputRef.current) importInputRef.current.value = '';
+    }
+  };
+
+  const filteredProducts = store.products.filter((p) => {
+    const q = productSearch.trim().toLowerCase();
+    if (!q) return true;
+    return p.name.toLowerCase().includes(q) || p.category.toLowerCase().includes(q);
+  });
+
+  const cleanWa = sanitizePhone(settingsDraft.whatsappNumber);
+  const testWaUrl = buildWhatsAppUrl(
+    cleanWa,
+    buildConsultationMessage({ ...settingsDraft, whatsappNumber: cleanWa })
+  );
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-[#051326]/75 p-4 backdrop-blur-xs"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="admin-panel-title"
+      onClick={onClose}
+    >
+      <div
+        className="flex max-h-[92vh] w-full max-w-5xl flex-col overflow-hidden rounded-2xl bg-white shadow-2xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* Top bar */}
+        <div className="flex items-center justify-between border-b border-[#E2E8F0] px-6 py-4">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <Lock className="h-4 w-4 shrink-0 text-[#B38118]" aria-hidden="true" />
+            <h2
+              id="admin-panel-title"
+              className="truncate font-display text-lg font-bold text-[#0B1B33]"
+            >
+              Panel Admin — Kelola Toko & Firebase
+            </h2>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            {token && adminEmail && (
+              <span className="hidden sm:inline text-xs font-medium text-[#52607A] truncate max-w-[200px]">
+                {adminEmail}
+              </span>
+            )}
+            {token && (
+              <button
+                type="button"
+                onClick={handleLogout}
+                className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-[#CBD5E1] px-3 py-1.5 text-xs font-medium text-[#0B1B33] hover:bg-[#F8FAFC] cursor-pointer whitespace-nowrap"
+              >
+                <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Keluar</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Tutup panel admin"
+              className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-[#52607A] hover:bg-[#F1F5F9] hover:text-[#0B1B33] cursor-pointer"
+            >
+              <X className="h-5 w-5" />
+            </button>
+          </div>
+        </div>
+
+        {/* Auth Gate — Firebase Google Sign-In */}
+        {!token ? (
+          <div className="flex flex-1 items-center justify-center overflow-y-auto p-6 sm:p-10">
+            <div className="w-full max-w-md space-y-5 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-6">
+              <div>
+                <h3 className="font-display text-lg font-bold text-[#0B1B33]">
+                  Masuk ke Panel Admin
+                </h3>
+                <p className="mt-1.5 text-sm leading-relaxed text-[#4E5E77]">
+                  Masuk menggunakan akun Google admin (<strong>{BOOTSTRAPPED_ADMIN_EMAIL}</strong>)
+                  untuk mengelola produk, harga, ulasan, dan pesanan yang tersimpan permanen di Firebase.
+                </p>
+              </div>
+
+              {authError && (
+                <p className="rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-3 py-2 text-xs font-medium text-[#B91C1C]">
+                  {authError}
+                </p>
+              )}
+
+              <button
+                type="button"
+                disabled={authLoading}
+                onClick={() => void handleGoogleSignIn()}
+                className="flex min-h-11 w-full items-center justify-center gap-2.5 rounded-lg bg-[#071A36] px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#0C2850] disabled:opacity-60 cursor-pointer"
+              >
+                <Lock className="h-4 w-4 text-[#F2C450]" aria-hidden="true" />
+                <span>
+                  {authLoading ? 'Membuka Google Sign-In...' : 'Masuk dengan Google (Admin)'}
+                </span>
+              </button>
+
+              <p className="text-xs leading-relaxed text-[#52607A]">
+                Catatan: Untuk login Google dari GitHub Pages, pastikan domain{' '}
+                <strong>genkreatif.github.io</strong> sudah ditambahkan di Firebase Console →
+                Authentication → Settings → Authorized domains.
+              </p>
+            </div>
+          </div>
+        ) : (
+          <>
+            {/* Tabs */}
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E2E8F0] px-6 py-3">
+              <div className="flex flex-wrap items-center gap-1 rounded-lg bg-[#F1F5F9] p-1">
+                {(
+                  [
+                    { id: 'products', label: `Produk (${store.products.length})` },
+                    { id: 'categories', label: 'Kategori' },
+                    { id: 'portfolio', label: `Portofolio (${store.portfolio.length})` },
+                    { id: 'content', label: 'FAQ & Legal' },
+                    { id: 'reviews', label: 'Ulasan' },
+                    { id: 'orders', label: 'Pesanan' },
+                    { id: 'settings', label: 'Kontak & WA' },
+                    { id: 'backup', label: 'Backup' },
+                  ] as { id: AdminTab; label: string }[]
+                ).map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => {
+                      setActiveTab(tab.id);
+                      setEditingDraft(null);
+                    }}
+                    className={`rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      activeTab === tab.id
+                        ? 'bg-white text-[#0B1B33] shadow-xs'
+                        : 'text-[#52607A] hover:text-[#0B1B33]'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+
+              {notice && (
+                <p
+                  className={`text-xs font-medium ${
+                    notice.type === 'ok' ? 'text-[#15803D]' : 'text-[#B91C1C]'
+                  }`}
+                >
+                  {notice.text}
+                </p>
+              )}
+            </div>
+
+            {/* Body */}
+            <div className="flex-1 overflow-y-auto px-6 py-5">
+              {/* TAB: PRODUCTS LIST */}
+              {activeTab === 'products' && !editingDraft && (
+                <div className="space-y-4">
+                  {seededInCloud === false && (
+                    <div className="flex flex-col gap-3 rounded-xl border border-[#F59E0B]/50 bg-[#FFFBEB] p-4 sm:flex-row sm:items-center sm:justify-between">
+                      <div>
+                        <p className="text-sm font-semibold text-[#92400E]">
+                          Katalog belum dipublikasikan ke Firebase
+                        </p>
+                        <p className="mt-0.5 text-xs text-[#92400E]/90">
+                          Klik tombol di samping sekali saja agar 5 produk aktif, pengaturan WhatsApp,
+                          dan jumlah pesanan mulai tersimpan permanen untuk semua pengunjung.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handleSeedToFirebase()}
+                        className="inline-flex min-h-9 shrink-0 items-center justify-center rounded-lg bg-[#B38118] px-4 py-2 text-xs font-semibold text-white hover:bg-[#966C13] disabled:opacity-60 cursor-pointer whitespace-nowrap"
+                      >
+                        {busy ? 'Menyinkronkan...' : 'Publikasikan Katalog ke Firebase'}
+                      </button>
+                    </div>
+                  )}
+                  <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                    <div className="relative w-full sm:w-72">
+                      <Search
+                        className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#64748B]"
+                        aria-hidden="true"
+                      />
+                      <input
+                        type="search"
+                        value={productSearch}
+                        onChange={(e) => setProductSearch(e.target.value)}
+                        placeholder="Cari produk untuk diedit..."
+                        className="min-h-9 w-full rounded-lg border border-[#CBD5E1] bg-white pl-9 pr-3 text-sm text-[#0B1B33] focus:border-[#0B1B33] focus:outline-none"
+                      />
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <input
+                        ref={quickPhotoInputRef}
+                        type="file"
+                        accept="image/png,image/jpeg,image/webp,image/gif"
+                        className="hidden"
+                        onChange={(e) => handleQuickPhotoUpload(e.target.files?.[0])}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setEditingDraft(emptyDraft(store.categories[0] || 'Umum'))}
+                        className="inline-flex min-h-9 items-center justify-center gap-1.5 rounded-lg bg-[#071A36] px-4 py-2 text-sm font-semibold text-white hover:bg-[#0C2850] whitespace-nowrap cursor-pointer"
+                      >
+                        <Plus className="h-4 w-4" aria-hidden="true" />
+                        <span>Tambah Produk Baru</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="overflow-hidden rounded-xl border border-[#E2E8F0]">
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left text-sm">
+                        <thead className="border-b border-[#E2E8F0] bg-[#F8FAFC] text-xs font-semibold text-[#52607A]">
+                          <tr>
+                            <th className="px-4 py-3">Produk / Jasa</th>
+                            <th className="px-4 py-3">Kategori</th>
+                            <th className="px-4 py-3 text-right">Harga</th>
+                            <th className="px-4 py-3">Status</th>
+                            <th className="px-4 py-3 text-right">Aksi</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[#E2E8F0]">
+                          {filteredProducts.map((item) => (
+                            <tr key={item.id} className="hover:bg-[#F8FAFC]">
+                              <td className="px-4 py-3 font-medium text-[#0B1B33]">
+                                <div className="flex items-center gap-3">
+                                  {item.imageUrl ? (
+                                    <img
+                                      src={resolveImageUrl(item.imageUrl)}
+                                      alt={item.name}
+                                      referrerPolicy="no-referrer"
+                                      className="h-9 w-12 rounded object-cover shrink-0 border border-[#E2E8F0]"
+                                    />
+                                  ) : (
+                                    <div className="h-9 w-12 rounded bg-[#071A36] text-[10px] font-bold text-[#F2C450] flex items-center justify-center shrink-0">
+                                      {item.name.slice(0, 2).toUpperCase()}
+                                    </div>
+                                  )}
+                                  <div className="min-w-0">
+                                    <p className="truncate font-semibold">{item.name}</p>
+                                    <p className="truncate text-xs font-normal text-[#52607A] tabular-nums">
+                                      {item.unit} · {item.turnaround} ·{' '}
+                                      <strong className="font-semibold text-[#0B1B33]">
+                                        {item.orderCount ?? 0} dipesan
+                                      </strong>
+                                      {(item.reviews?.length ?? 0) > 0 && (
+                                        <>
+                                          {' · '}★ {computeRatingStats(item.reviews).average.toFixed(1)} (
+                                          {item.reviews?.length})
+                                        </>
+                                      )}
+                                    </p>
+                                  </div>
+                                </div>
+                              </td>
+                              <td className="px-4 py-3 text-[#4E5E77] whitespace-nowrap">
+                                {item.category}
+                              </td>
+                              <td className="px-4 py-3 text-right font-semibold tabular-nums text-[#0B1B33] whitespace-nowrap">
+                                {formatRupiah(item.price)}
+                              </td>
+                              <td className="px-4 py-3 whitespace-nowrap text-xs font-medium">
+                                <span className={item.inStock ? 'text-[#15803D]' : 'text-[#B91C1C]'}>
+                                  {item.inStock ? 'Tersedia' : 'Habis'}
+                                </span>
+                              </td>
+                              <td className="px-4 py-3 text-right whitespace-nowrap">
+                                <div className="inline-flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() => {
+                                      setQuickPhotoTargetId(item.id);
+                                      quickPhotoInputRef.current?.click();
+                                    }}
+                                    aria-label={`Ganti foto ${item.name}`}
+                                    title="Ganti foto katalog"
+                                    className="inline-flex h-8 w-8 items-center justify-center rounded-md text-[#B38118] hover:bg-[#FEF3C7] cursor-pointer"
+                                  >
+                                    <ImagePlus className="h-4 w-4" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setEditingDraft(productToDraft(item))}
+                                    aria-label={`Edit ${item.name}`}
+                                    className="inline-flex h-8 w-8 items-center justify-center rounded-md text-[#0B1B33] hover:bg-[#E2E8F0] cursor-pointer"
+                                  >
+                                    <Pencil className="h-4 w-4" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setEditingDraft({
+                                        ...productToDraft(item),
+                                        id: undefined,
+                                        name: `${item.name} (Salinan)`,
+                                      })
+                                    }
+                                    aria-label={`Duplikat ${item.name}`}
+                                    className="inline-flex h-8 w-8 items-center justify-center rounded-md text-[#52607A] hover:bg-[#E2E8F0] cursor-pointer"
+                                  >
+                                    <Copy className="h-4 w-4" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() => void handleDeleteProduct(item)}
+                                    aria-label={`Hapus ${item.name}`}
+                                    className="inline-flex h-8 w-8 items-center justify-center rounded-md text-[#991B1B] hover:bg-[#FEF2F2] cursor-pointer"
+                                  >
+                                    <Trash2 className="h-4 w-4" />
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* PRODUCT EDITOR FORM */}
+              {activeTab === 'products' && editingDraft && (
+                <form onSubmit={handleSaveProduct} className="space-y-4">
+                  <div className="flex items-center justify-between border-b border-[#E2E8F0] pb-3">
+                    <h3 className="font-display text-base font-bold text-[#0B1B33]">
+                      {editingDraft.id ? 'Edit Produk / Layanan' : 'Tambah Produk / Layanan Baru'}
+                    </h3>
+                    <button
+                      type="button"
+                      onClick={() => setEditingDraft(null)}
+                      className="text-sm font-medium text-[#52607A] hover:text-[#0B1B33] cursor-pointer"
+                    >
+                      Batal
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                    <label className="block text-sm">
+                      <span className="font-medium text-[#0B1B33]">Nama Produk / Jasa *</span>
+                      <input
+                        type="text"
+                        value={editingDraft.name}
+                        onChange={(e) =>
+                          setEditingDraft((d) => (d ? { ...d, name: e.target.value } : d))
+                        }
+                        className="mt-1 w-full rounded-lg border border-[#CBD5E1] px-3 py-2 text-sm text-[#0B1B33] focus:border-[#0B1B33] focus:outline-none"
+                      />
+                    </label>
+                    <label className="block text-sm">
+                      <span className="font-medium text-[#0B1B33]">Kategori *</span>
+                      <input
+                        list="admin-category-list"
+                        value={editingDraft.category}
+                        onChange={(e) =>
+                          setEditingDraft((d) => (d ? { ...d, category: e.target.value } : d))
+                        }
+                        className="mt-1 w-full rounded-lg border border-[#CBD5E1] px-3 py-2 text-sm text-[#0B1B33] focus:border-[#0B1B33] focus:outline-none"
+                      />
+                      <datalist id="admin-category-list">
+                        {store.categories.map((cat) => (
+                          <option key={cat} value={cat} />
+                        ))}
+                      </datalist>
+                    </label>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
+                    <label className="block text-sm">
+                      <span className="font-medium text-[#0B1B33]">Harga (Rp) *</span>
+                      <input
+                        type="number"
+                        min="0"
+                        value={editingDraft.price}
+                        onChange={(e) =>
+                          setEditingDraft((d) => (d ? { ...d, price: e.target.value } : d))
+                        }
+                        className="mt-1 w-full rounded-lg border border-[#CBD5E1] px-3 py-2 text-sm tabular-nums text-[#0B1B33] focus:border-[#0B1B33] focus:outline-none"
+                      />
+                    </label>
+                    <label className="block text-sm">
+                      <span className="font-medium text-[#0B1B33]">Satuan</span>
+                      <input
+                        type="text"
+                        value={editingDraft.unit}
+                        onChange={(e) =>
+                          setEditingDraft((d) => (d ? { ...d, unit: e.target.value } : d))
+                        }
+                        className="mt-1 w-full rounded-lg border border-[#CBD5E1] px-3 py-2 text-sm text-[#0B1B33] focus:border-[#0B1B33] focus:outline-none"
+                      />
+                    </label>
+                    <label className="block text-sm">
+                      <span className="font-medium text-[#0B1B33]">Estimasi</span>
+                      <input
+                        type="text"
+                        value={editingDraft.turnaround}
+                        onChange={(e) =>
+                          setEditingDraft((d) => (d ? { ...d, turnaround: e.target.value } : d))
+                        }
+                        className="mt-1 w-full rounded-lg border border-[#CBD5E1] px-3 py-2 text-sm text-[#0B1B33] focus:border-[#0B1B33] focus:outline-none"
+                      />
+                    </label>
+                    <label className="block text-sm">
+                      <span className="font-medium text-[#0B1B33]">Garansi</span>
+                      <input
+                        type="text"
+                        value={editingDraft.revisions}
+                        onChange={(e) =>
+                          setEditingDraft((d) => (d ? { ...d, revisions: e.target.value } : d))
+                        }
+                        className="mt-1 w-full rounded-lg border border-[#CBD5E1] px-3 py-2 text-sm text-[#0B1B33] focus:border-[#0B1B33] focus:outline-none"
+                      />
+                    </label>
+                  </div>
+
+                  <div className="space-y-3 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-sm font-medium text-[#0B1B33]">Foto Katalog</span>
+                      <div className="flex items-center gap-2">
+                        <input
+                          ref={imageInputRef}
+                          type="file"
+                          accept="image/png,image/jpeg,image/webp,image/gif"
+                          className="hidden"
+                          onChange={(e) =>
+                            readValidatedImage(e.target.files?.[0], (url) =>
+                              setEditingDraft((d) => (d ? { ...d, imageUrl: url } : d))
+                            )
+                          }
+                        />
+                        <button
+                          type="button"
+                          onClick={() => imageInputRef.current?.click()}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-[#CBD5E1] bg-white px-3 py-1.5 text-xs font-medium text-[#0B1B33] hover:bg-[#F1F5F9] cursor-pointer"
+                        >
+                          <ImagePlus className="h-3.5 w-3.5" />
+                          <span>Unggah Foto (Tanpa Batas MB)</span>
+                        </button>
+                        {editingDraft.imageUrl && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setEditingDraft((d) => (d ? { ...d, imageUrl: '' } : d))
+                            }
+                            className="text-xs font-medium text-[#991B1B] hover:underline cursor-pointer"
+                          >
+                            Hapus Foto
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <div>
+                        <input
+                          type="url"
+                          value={
+                            editingDraft.imageUrl.startsWith('data:') ? '' : editingDraft.imageUrl
+                          }
+                          onChange={(e) =>
+                            setEditingDraft((d) => (d ? { ...d, imageUrl: e.target.value } : d))
+                          }
+                          onPaste={(e) => {
+                            const items = e.clipboardData?.items;
+                            if (!items) return;
+                            for (const item of Array.from(items)) {
+                              if (item.type.startsWith('image/')) {
+                                const file = item.getAsFile();
+                                if (file) {
+                                  e.preventDefault();
+                                  void readValidatedImage(file, (url) =>
+                                    setEditingDraft((d) => (d ? { ...d, imageUrl: url } : d))
+                                  );
+                                  showNotice('ok', 'Gambar berhasil ditempel langsung dari clipboard.');
+                                  return;
+                                }
+                              }
+                            }
+                          }}
+                          placeholder="Tempel URL foto / Google Drive / Ctrl+V gambar"
+                          className="w-full rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-sm text-[#0B1B33] focus:border-[#0B1B33] focus:outline-none"
+                        />
+                        <p className="mt-1 text-[11px] text-[#52607A]">
+                          Link foto langsung (HTTPS / Google Drive / Dropbox / GitHub / Imgur) terbuka tanpa memakan penyimpanan lokal. Bisa juga tekan <strong>Ctrl+V</strong> setelah menyalin gambar dari ChatGPT tanpa download.
+                        </p>
+                      </div>
+                      <select
+                        value={editingDraft.artwork}
+                        onChange={(e) =>
+                          setEditingDraft((d) =>
+                            d ? { ...d, artwork: e.target.value as ArtworkVariant } : d
+                          )
+                        }
+                        className="w-full rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-sm text-[#0B1B33] focus:border-[#0B1B33] focus:outline-none"
+                      >
+                        {ARTWORK_OPTIONS.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            Ilustrasi Cadangan: {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    {(() => {
+                      const diagnosis = diagnoseImageUrl(editingDraft.imageUrl);
+                      if (!diagnosis) return null;
+                      return (
+                        <p className="rounded-lg border border-[#F59E0B]/40 bg-[#FFFBEB] px-3 py-2 text-xs leading-relaxed text-[#92400E]">
+                          {diagnosis.message}
+                        </p>
+                      );
+                    })()}
+                    {editingDraft.imageUrl && (
+                      <div className="flex items-center gap-3 rounded-lg border border-[#E2E8F0] bg-white p-2">
+                        <img
+                          src={resolveImageUrl(editingDraft.imageUrl)}
+                          alt="Pratinjau foto katalog"
+                          referrerPolicy="no-referrer"
+                          className="h-14 w-20 rounded object-cover"
+                        />
+                        <p className="text-xs text-[#4E5E77]">Pratinjau foto kustom produk.</p>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                    <label className="block text-sm">
+                      <span className="font-medium text-[#0B1B33]">Label Sorotan</span>
+                      <input
+                        type="text"
+                        value={editingDraft.highlight}
+                        onChange={(e) =>
+                          setEditingDraft((d) => (d ? { ...d, highlight: e.target.value } : d))
+                        }
+                        placeholder="Terlaris / Baru / Promo"
+                        className="mt-1 w-full rounded-lg border border-[#CBD5E1] px-3 py-2 text-sm text-[#0B1B33] focus:border-[#0B1B33] focus:outline-none"
+                      />
+                    </label>
+                    <label className="flex items-center gap-2.5 pt-6 text-sm font-medium text-[#0B1B33] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={editingDraft.inStock}
+                        onChange={(e) =>
+                          setEditingDraft((d) => (d ? { ...d, inStock: e.target.checked } : d))
+                        }
+                        className="h-4 w-4 rounded border-[#CBD5E1]"
+                      />
+                      <span>Produk Tersedia</span>
+                    </label>
+                  </div>
+
+                  <label className="block text-sm">
+                    <span className="font-medium text-[#0B1B33]">Deskripsi Singkat</span>
+                    <textarea
+                      rows={2}
+                      value={editingDraft.shortDescription}
+                      onChange={(e) =>
+                        setEditingDraft((d) =>
+                          d ? { ...d, shortDescription: e.target.value } : d
+                        )
+                      }
+                      className="mt-1 w-full resize-none rounded-lg border border-[#CBD5E1] px-3 py-2 text-sm text-[#0B1B33] focus:border-[#0B1B33] focus:outline-none"
+                    />
+                  </label>
+
+                  <label className="block text-sm">
+                    <span className="font-medium text-[#0B1B33]">Deskripsi Lengkap</span>
+                    <textarea
+                      rows={3}
+                      value={editingDraft.fullDescription}
+                      onChange={(e) =>
+                        setEditingDraft((d) =>
+                          d ? { ...d, fullDescription: e.target.value } : d
+                        )
+                      }
+                      className="mt-1 w-full resize-none rounded-lg border border-[#CBD5E1] px-3 py-2 text-sm text-[#0B1B33] focus:border-[#0B1B33] focus:outline-none"
+                    />
+                  </label>
+
+                  <label className="block text-sm">
+                    <span className="font-medium text-[#0B1B33]">
+                      Poin Keunggulan (1 baris per poin)
+                    </span>
+                    <textarea
+                      rows={3}
+                      value={editingDraft.deliverablesText}
+                      onChange={(e) =>
+                        setEditingDraft((d) =>
+                          d ? { ...d, deliverablesText: e.target.value } : d
+                        )
+                      }
+                      className="mt-1 w-full resize-none rounded-lg border border-[#CBD5E1] px-3 py-2 text-sm text-[#0B1B33] focus:border-[#0B1B33] focus:outline-none"
+                    />
+                  </label>
+
+                  <div className="flex items-center gap-3 border-t border-[#E2E8F0] pt-4">
+                    <button
+                      type="submit"
+                      disabled={busy}
+                      className="inline-flex min-h-10 items-center gap-2 rounded-lg bg-[#071A36] px-5 py-2 text-sm font-semibold text-white hover:bg-[#0C2850] disabled:opacity-60 cursor-pointer"
+                    >
+                      <Check className="h-4 w-4 text-[#F2C450]" />
+                      <span>{busy ? 'Menyimpan...' : 'Simpan Produk'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setEditingDraft(null)}
+                      className="min-h-10 rounded-lg border border-[#CBD5E1] px-4 py-2 text-sm font-medium text-[#0B1B33] hover:bg-[#F8FAFC] cursor-pointer"
+                    >
+                      Batal
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {/* TAB: CATEGORIES */}
+              {activeTab === 'categories' && (
+                <div className="max-w-xl space-y-5">
+                  <form onSubmit={handleAddCategory} className="flex gap-2">
+                    <input
+                      type="text"
+                      value={newCategoryName}
+                      onChange={(e) => setNewCategoryName(e.target.value)}
+                      placeholder="Tambah kategori baru..."
+                      className="min-h-10 flex-1 rounded-lg border border-[#CBD5E1] px-3 py-2 text-sm text-[#0B1B33] focus:border-[#0B1B33] focus:outline-none"
+                    />
+                    <button
+                      type="submit"
+                      disabled={busy || !newCategoryName.trim()}
+                      className="inline-flex min-h-10 items-center gap-1.5 rounded-lg bg-[#071A36] px-4 py-2 text-sm font-semibold text-white hover:bg-[#0C2850] disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                    >
+                      <Plus className="h-4 w-4" />
+                      <span>Tambah</span>
+                    </button>
+                  </form>
+                  <ul className="divide-y divide-[#E2E8F0] rounded-xl border border-[#E2E8F0]">
+                    {store.categories.map((cat) => (
+                      <li
+                        key={cat}
+                        className="flex items-center justify-between gap-4 px-4 py-3 text-sm"
+                      >
+                        <div>
+                          <p className="font-medium text-[#0B1B33]">{cat}</p>
+                          <p className="text-xs text-[#52607A] tabular-nums">
+                            {store.products.filter((p) => p.category === cat).length} produk
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={busy || store.categories.length <= 1}
+                          onClick={() => void handleRemoveCategory(cat)}
+                          className="inline-flex items-center gap-1 text-xs font-medium text-[#991B1B] hover:underline disabled:opacity-40 cursor-pointer"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          <span>Hapus</span>
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {/* TAB: PORTFOLIO */}
+              {activeTab === 'portfolio' && (
+                <div className="space-y-6">
+                  <form
+                    onSubmit={handleAddPortfolio}
+                    className="space-y-3 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-4"
+                  >
+                    <h3 className="font-display text-sm font-bold text-[#0B1B33]">
+                      Tambah Contoh Karya / Portofolio
+                    </h3>
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <input
+                        type="text"
+                        value={portoTitle}
+                        onChange={(e) => setPortoTitle(e.target.value)}
+                        placeholder="Judul karya (misal: Editing Skripsi 120 Hal)"
+                        className="rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-sm text-[#0B1B33]"
+                      />
+                      <input
+                        type="text"
+                        value={portoCategory}
+                        onChange={(e) => setPortoCategory(e.target.value)}
+                        placeholder="Kategori"
+                        className="rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-sm text-[#0B1B33]"
+                      />
+                    </div>
+                    <textarea
+                      rows={2}
+                      value={portoSummary}
+                      onChange={(e) => setPortoSummary(e.target.value)}
+                      placeholder="Ringkasan singkat pekerjaan yang dilakukan..."
+                      className="w-full resize-none rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-sm text-[#0B1B33]"
+                    />
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                      <input
+                        type="text"
+                        value={portoResult}
+                        onChange={(e) => setPortoResult(e.target.value)}
+                        placeholder="Hasil (misal: Selesai 2 hari)"
+                        className="rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-sm text-[#0B1B33]"
+                      />
+                      <select
+                        value={portoArtwork}
+                        onChange={(e) => setPortoArtwork(e.target.value as ArtworkVariant)}
+                        className="rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-sm text-[#0B1B33]"
+                      >
+                        {ARTWORK_OPTIONS.map((o) => (
+                          <option key={o.value} value={o.value}>
+                            Ilustrasi: {o.label}
+                          </option>
+                        ))}
+                      </select>
+                      <div className="flex items-center gap-2">
+                        <input
+                          ref={portoImageRef}
+                          type="file"
+                          accept="image/png,image/jpeg,image/webp,image/gif"
+                          className="hidden"
+                          onChange={(e) =>
+                            readValidatedImage(e.target.files?.[0], (url) => setPortoImage(url))
+                          }
+                        />
+                        <button
+                          type="button"
+                          onClick={() => portoImageRef.current?.click()}
+                          className="inline-flex min-h-9 flex-1 items-center justify-center gap-1.5 rounded-lg border border-[#CBD5E1] bg-white px-3 py-1.5 text-xs font-medium text-[#0B1B33] hover:bg-[#F1F5F9] cursor-pointer"
+                        >
+                          <ImagePlus className="h-3.5 w-3.5" />
+                          <span>{portoImage ? 'Foto Dipilih' : 'Unggah Foto'}</span>
+                        </button>
+                      </div>
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={busy}
+                      className="inline-flex min-h-9 items-center gap-1.5 rounded-lg bg-[#071A36] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0C2850] cursor-pointer"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      <span>Tambahkan Portofolio</span>
+                    </button>
+                  </form>
+
+                  <ul className="divide-y divide-[#E2E8F0] rounded-xl border border-[#E2E8F0]">
+                    {store.portfolio.map((item) => (
+                      <li
+                        key={item.id}
+                        className="flex items-center justify-between gap-4 px-4 py-3 text-sm"
+                      >
+                        <div className="min-w-0">
+                          <p className="truncate font-semibold text-[#0B1B33]">{item.title}</p>
+                          <p className="truncate text-xs text-[#52607A]">
+                            {item.category}
+                            {item.resultNote ? ` · ${item.resultNote}` : ''}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void handleDeletePortfolio(item.id)}
+                          className="inline-flex shrink-0 items-center gap-1 text-xs font-medium text-[#991B1B] hover:underline cursor-pointer"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          <span>Hapus</span>
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {/* TAB: FAQ & LEGAL */}
+              {activeTab === 'content' && (
+                <form onSubmit={handleSaveContent} className="space-y-6">
+                  <div className="space-y-3">
+                    <h3 className="font-display text-sm font-bold text-[#0B1B33]">
+                      Pertanyaan Umum (FAQ)
+                    </h3>
+                    <div className="space-y-2.5">
+                      {faqsDraft.map((faq) => (
+                        <div
+                          key={faq.id}
+                          className="flex items-start justify-between gap-3 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-3"
+                        >
+                          <div className="min-w-0 flex-1 text-sm">
+                            <p className="font-semibold text-[#0B1B33]">{faq.question}</p>
+                            <p className="mt-1 text-xs text-[#4E5E77]">{faq.answer}</p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setFaqsDraft((prev) => prev.filter((item) => item.id !== faq.id))
+                            }
+                            aria-label="Hapus FAQ"
+                            className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded text-[#991B1B] hover:bg-[#FEF2F2] cursor-pointer"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                    <div className="grid grid-cols-1 gap-2 rounded-lg border border-dashed border-[#CBD5E1] p-3">
+                      <input
+                        type="text"
+                        value={newFaqQ}
+                        onChange={(e) => setNewFaqQ(e.target.value)}
+                        placeholder="Pertanyaan baru..."
+                        className="rounded-md border border-[#CBD5E1] bg-white px-3 py-1.5 text-sm"
+                      />
+                      <textarea
+                        rows={2}
+                        value={newFaqA}
+                        onChange={(e) => setNewFaqA(e.target.value)}
+                        placeholder="Jawaban..."
+                        className="resize-none rounded-md border border-[#CBD5E1] bg-white px-3 py-1.5 text-sm"
+                      />
+                      <button
+                        type="button"
+                        onClick={handleAddFaqItem}
+                        className="inline-flex w-fit items-center gap-1 rounded-md border border-[#0B1B33] px-3 py-1.5 text-xs font-semibold text-[#0B1B33] hover:bg-[#F1F5F9] cursor-pointer"
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                        <span>Tambah Baris FAQ</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="space-y-4 border-t border-[#E2E8F0] pt-5">
+                    <h3 className="font-display text-sm font-bold text-[#0B1B33]">
+                      Dokumen Legal Resmi
+                    </h3>
+                    <label className="block text-sm">
+                      <span className="font-medium text-[#0B1B33]">Syarat & Ketentuan</span>
+                      <textarea
+                        rows={4}
+                        value={legalDraft.terms}
+                        onChange={(e) =>
+                          setLegalDraft((l) => ({ ...l, terms: e.target.value }))
+                        }
+                        className="mt-1 w-full rounded-lg border border-[#CBD5E1] px-3 py-2 text-sm text-[#0B1B33]"
+                      />
+                    </label>
+                    <label className="block text-sm">
+                      <span className="font-medium text-[#0B1B33]">Kebijakan Privasi</span>
+                      <textarea
+                        rows={4}
+                        value={legalDraft.privacy}
+                        onChange={(e) =>
+                          setLegalDraft((l) => ({ ...l, privacy: e.target.value }))
+                        }
+                        className="mt-1 w-full rounded-lg border border-[#CBD5E1] px-3 py-2 text-sm text-[#0B1B33]"
+                      />
+                    </label>
+                    <label className="block text-sm">
+                      <span className="font-medium text-[#0B1B33]">
+                        Kebijakan Revisi & Refund
+                      </span>
+                      <textarea
+                        rows={4}
+                        value={legalDraft.refund}
+                        onChange={(e) =>
+                          setLegalDraft((l) => ({ ...l, refund: e.target.value }))
+                        }
+                        className="mt-1 w-full rounded-lg border border-[#CBD5E1] px-3 py-2 text-sm text-[#0B1B33]"
+                      />
+                    </label>
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={busy}
+                    className="inline-flex min-h-10 items-center gap-2 rounded-lg bg-[#071A36] px-5 py-2 text-sm font-semibold text-white hover:bg-[#0C2850] disabled:opacity-60 cursor-pointer"
+                  >
+                    <Check className="h-4 w-4 text-[#F2C450]" />
+                    <span>{busy ? 'Menyimpan...' : 'Simpan FAQ & Kebijakan'}</span>
+                  </button>
+                </form>
+              )}
+
+              {/* TAB: REVIEWS MODERATION */}
+              {activeTab === 'reviews' && (
+                <div className="space-y-4">
+                  <p className="text-sm text-[#4E5E77]">
+                    Kelola, setujui, sembunyikan, atau hapus ulasan pelanggan. Aktifkan mode
+                    persetujuan wajib di tab <strong>Kontak & WA</strong> untuk anti-spam.
+                  </p>
+                  {reviewsLoading ? (
+                    <p className="py-10 text-center text-sm text-[#52607A]">Memuat ulasan...</p>
+                  ) : adminReviews.length === 0 ? (
+                    <div className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] px-6 py-12 text-center">
+                      <p className="font-display text-sm font-semibold text-[#0B1B33]">
+                        Belum ada ulasan masuk
+                      </p>
+                    </div>
+                  ) : (
+                    <ul className="space-y-3">
+                      {adminReviews.map((rev) => {
+                        const isApproved = rev.approved !== false;
+                        return (
+                          <li
+                            key={`${rev.productId}-${rev.id}`}
+                            className="flex flex-col gap-3 rounded-xl border border-[#E2E8F0] bg-white p-4 sm:flex-row sm:items-start sm:justify-between"
+                          >
+                            <div className="min-w-0 flex-1 space-y-1.5">
+                              <div className="flex flex-wrap items-center gap-2 text-xs text-[#52607A]">
+                                <span className="font-semibold text-[#0B1B33]">
+                                  {rev.productName}
+                                </span>
+                                <span>·</span>
+                                <span>{rev.authorName}</span>
+                                <span>·</span>
+                                <StarRatingDisplay rating={rev.rating} size="sm" />
+                                <span>·</span>
+                                <span
+                                  className={
+                                    isApproved
+                                      ? 'font-semibold text-[#15803D]'
+                                      : 'font-semibold text-[#B38118]'
+                                  }
+                                >
+                                  {isApproved ? 'Tayang' : 'Menunggu Persetujuan'}
+                                </span>
+                              </div>
+                              <p className="text-sm text-[#334155]">{rev.comment}</p>
+                              {rev.imageUrl && (
+                                <img
+                                  src={resolveImageUrl(rev.imageUrl)}
+                                  alt={`Foto ulasan ${rev.authorName}`}
+                                  referrerPolicy="no-referrer"
+                                  className="mt-2 h-20 w-28 rounded-lg border border-[#E2E8F0] object-cover"
+                                />
+                              )}
+                            </div>
+                            <div className="flex shrink-0 items-center gap-2">
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() =>
+                                  void handleToggleReviewApproval(
+                                    rev.productId,
+                                    rev.id,
+                                    !isApproved
+                                  )
+                                }
+                                className="inline-flex min-h-8 items-center rounded-md border border-[#CBD5E1] px-2.5 py-1 text-xs font-medium text-[#0B1B33] hover:bg-[#F1F5F9] cursor-pointer"
+                              >
+                                {isApproved ? 'Sembunyikan' : 'Setujui'}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => void handleDeleteReview(rev.productId, rev.id)}
+                                className="inline-flex min-h-8 items-center gap-1 rounded-md border border-[#FECACA] px-2.5 py-1 text-xs font-medium text-[#991B1B] hover:bg-[#FEF2F2] cursor-pointer"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                                <span>Hapus</span>
+                              </button>
+                            </div>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </div>
+              )}
+
+              {/* TAB: ORDERS */}
+              {activeTab === 'orders' && (
+                <div className="space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-xs text-[#4E5E77]">
+                      Klik <strong>ACC Pesanan</strong> untuk mengonfirmasi antrian agar status
+                      pembeli langsung berubah di menu <strong>Pesanan Saya</strong>.
+                    </p>
+                    <button
+                      type="button"
+                      disabled={ordersLoading}
+                      onClick={() => void handleRefreshOrders()}
+                      className="inline-flex min-h-8 items-center gap-1.5 rounded-lg border border-[#CBD5E1] bg-white px-3 py-1 text-xs font-medium text-[#0B1B33] hover:bg-[#F8FAFC] disabled:opacity-60 cursor-pointer whitespace-nowrap"
+                    >
+                      <RefreshCw
+                        className={`h-3.5 w-3.5 ${ordersLoading ? 'animate-spin' : ''}`}
+                        aria-hidden="true"
+                      />
+                      <span>Muat Ulang Pesanan</span>
+                    </button>
+                  </div>
+
+                  {orderFeedback && (
+                    <div
+                      className={`rounded-lg border px-3.5 py-2.5 text-xs font-medium ${
+                        orderFeedback.type === 'ok'
+                          ? 'border-[#BBF7D0] bg-[#F0FDF4] text-[#15803D]'
+                          : 'border-[#FECACA] bg-[#FEF2F2] text-[#B91C1C]'
+                      }`}
+                    >
+                      {orderFeedback.text}
+                    </div>
+                  )}
+
+                  {ordersLoading ? (
+                    <p className="py-10 text-center text-sm text-[#52607A]">
+                      Memuat daftar pesanan...
+                    </p>
+                  ) : orders.length === 0 ? (
+                    <div className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] px-6 py-12 text-center">
+                      <p className="font-display text-sm font-semibold text-[#0B1B33]">
+                        Belum ada pesanan masuk
+                      </p>
+                    </div>
+                  ) : (
+                    <ul className="space-y-3">
+                      {orders.map((order) => {
+                        const isQueued =
+                          order.status === 'Dalam Antrian' || order.status === 'Baru';
+                        const isAcc = order.status === 'Di-ACC';
+                        const isProcessing = order.status === 'Diproses';
+                        const isUpdating = updatingOrderCode === order.code;
+                        return (
+                          <li
+                            key={order.code}
+                            className={`rounded-xl border p-4 ${
+                              isQueued
+                                ? 'border-[#F59E0B]/60 bg-[#FFFBEB]/60'
+                                : 'border-[#E2E8F0] bg-white'
+                            }`}
+                          >
+                            <div className="flex flex-wrap items-start justify-between gap-3">
+                              <div>
+                                <p className="font-display text-sm font-bold text-[#0B1B33] tabular-nums">
+                                  {order.code} · {order.customerName}
+                                </p>
+                                <p className="mt-0.5 text-xs text-[#52607A]">
+                                  {order.createdAt} · {order.paymentMethod}
+                                  {order.customerPhone ? ` · ${order.customerPhone}` : ''}
+                                  {order.buyerEmail ? ` · ${order.buyerEmail}` : ''}
+                                </p>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="font-display text-sm font-bold tabular-nums text-[#0B1B33]">
+                                  {formatRupiah(order.total)}
+                                </span>
+                                {isQueued && (
+                                  <button
+                                    type="button"
+                                    disabled={isUpdating}
+                                    onClick={() =>
+                                      void handleOrderStatusChange(order.code, 'Di-ACC')
+                                    }
+                                    className="inline-flex min-h-8 items-center gap-1 rounded-md bg-[#16A34A] px-3 py-1 text-xs font-semibold text-white hover:bg-[#15803D] disabled:opacity-60 cursor-pointer whitespace-nowrap"
+                                  >
+                                    <Check className="h-3.5 w-3.5" />
+                                    <span>{isUpdating ? 'Menyimpan...' : 'ACC Pesanan'}</span>
+                                  </button>
+                                )}
+                                {isAcc && (
+                                  <button
+                                    type="button"
+                                    disabled={isUpdating}
+                                    onClick={() =>
+                                      void handleOrderStatusChange(order.code, 'Diproses')
+                                    }
+                                    className="inline-flex min-h-8 items-center gap-1 rounded-md bg-[#1D4ED8] px-3 py-1 text-xs font-semibold text-white hover:bg-[#1E40AF] disabled:opacity-60 cursor-pointer whitespace-nowrap"
+                                  >
+                                    <span>{isUpdating ? 'Menyimpan...' : 'Mulai Proses'}</span>
+                                  </button>
+                                )}
+                                {isProcessing && (
+                                  <button
+                                    type="button"
+                                    disabled={isUpdating}
+                                    onClick={() =>
+                                      void handleOrderStatusChange(order.code, 'Selesai')
+                                    }
+                                    className="inline-flex min-h-8 items-center gap-1 rounded-md bg-[#15803D] px-3 py-1 text-xs font-semibold text-white hover:bg-[#166534] disabled:opacity-60 cursor-pointer whitespace-nowrap"
+                                  >
+                                    <Check className="h-3.5 w-3.5" />
+                                    <span>{isUpdating ? 'Menyimpan...' : 'Tandai Selesai'}</span>
+                                  </button>
+                                )}
+                                <select
+                                  disabled={isUpdating}
+                                  value={order.status}
+                                  onChange={(e) =>
+                                    void handleOrderStatusChange(
+                                      order.code,
+                                      e.target.value as OrderStatus
+                                    )
+                                  }
+                                  className="rounded-md border border-[#CBD5E1] bg-white px-2.5 py-1 text-xs font-medium text-[#0B1B33] disabled:opacity-60"
+                                >
+                                  {ORDER_STATUSES.map((st) => (
+                                    <option key={st} value={st}>
+                                      {st}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                            </div>
+                            <ul className="mt-3 space-y-1 border-t border-[#EDF1F7] pt-2.5 text-xs text-[#4E5E77]">
+                              {order.items.map((it, idx) => (
+                                <li key={`${order.code}-${idx}`} className="flex justify-between gap-4">
+                                  <span>
+                                    {it.quantity}x {it.name}
+                                  </span>
+                                  <span className="tabular-nums">{formatRupiah(it.subtotal)}</span>
+                                </li>
+                              ))}
+                            </ul>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </div>
+              )}
+
+              {/* TAB: SETTINGS & OFFICIAL CONTACT */}
+              {activeTab === 'settings' && (
+                <form onSubmit={handleSaveSettings} className="max-w-2xl space-y-4">
+                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                    <label className="block text-sm">
+                      <span className="font-medium text-[#0B1B33]">Nama Toko</span>
+                      <input
+                        type="text"
+                        value={settingsDraft.storeName}
+                        onChange={(e) =>
+                          setSettingsDraft((s) => ({ ...s, storeName: e.target.value }))
+                        }
+                        className="mt-1 w-full rounded-lg border border-[#CBD5E1] px-3 py-2 text-sm text-[#0B1B33]"
+                      />
+                    </label>
+                    <label className="block text-sm">
+                      <span className="font-medium text-[#0B1B33]">Nomor WhatsApp Resmi</span>
+                      <input
+                        type="text"
+                        value={settingsDraft.whatsappNumber}
+                        onChange={(e) =>
+                          setSettingsDraft((s) => ({ ...s, whatsappNumber: e.target.value }))
+                        }
+                        className="mt-1 w-full rounded-lg border border-[#CBD5E1] px-3 py-2 text-sm tabular-nums text-[#0B1B33]"
+                      />
+                      <span className="mt-1 block text-xs text-[#52607A]">
+                        Aktif: {formatDisplayPhone(cleanWa)}
+                      </span>
+                    </label>
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                    <label className="block text-sm">
+                      <span className="font-medium text-[#0B1B33]">Email Resmi</span>
+                      <input
+                        type="email"
+                        value={settingsDraft.email}
+                        onChange={(e) =>
+                          setSettingsDraft((s) => ({ ...s, email: e.target.value }))
+                        }
+                        placeholder="halo@domainanda.id"
+                        className="mt-1 w-full rounded-lg border border-[#CBD5E1] px-3 py-2 text-sm text-[#0B1B33]"
+                      />
+                    </label>
+                    <label className="block text-sm">
+                      <span className="font-medium text-[#0B1B33]">Alamat / Domisili Usaha</span>
+                      <input
+                        type="text"
+                        value={settingsDraft.address}
+                        onChange={(e) =>
+                          setSettingsDraft((s) => ({ ...s, address: e.target.value }))
+                        }
+                        placeholder="Kota, Indonesia"
+                        className="mt-1 w-full rounded-lg border border-[#CBD5E1] px-3 py-2 text-sm text-[#0B1B33]"
+                      />
+                    </label>
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                    <label className="block text-sm">
+                      <span className="font-medium text-[#0B1B33]">URL Instagram</span>
+                      <input
+                        type="url"
+                        value={settingsDraft.instagram}
+                        onChange={(e) =>
+                          setSettingsDraft((s) => ({ ...s, instagram: e.target.value }))
+                        }
+                        placeholder="https://instagram.com/..."
+                        className="mt-1 w-full rounded-lg border border-[#CBD5E1] px-3 py-2 text-sm text-[#0B1B33]"
+                      />
+                    </label>
+                    <label className="block text-sm">
+                      <span className="font-medium text-[#0B1B33]">URL TikTok</span>
+                      <input
+                        type="url"
+                        value={settingsDraft.tiktok}
+                        onChange={(e) =>
+                          setSettingsDraft((s) => ({ ...s, tiktok: e.target.value }))
+                        }
+                        placeholder="https://tiktok.com/@..."
+                        className="mt-1 w-full rounded-lg border border-[#CBD5E1] px-3 py-2 text-sm text-[#0B1B33]"
+                      />
+                    </label>
+                  </div>
+
+                  <label className="block text-sm">
+                    <span className="font-medium text-[#0B1B33]">Judul Utama (Hero)</span>
+                    <input
+                      type="text"
+                      value={settingsDraft.heroHeadline}
+                      onChange={(e) =>
+                        setSettingsDraft((s) => ({ ...s, heroHeadline: e.target.value }))
+                      }
+                      className="mt-1 w-full rounded-lg border border-[#CBD5E1] px-3 py-2 text-sm text-[#0B1B33]"
+                    />
+                  </label>
+
+                  <label className="block text-sm">
+                    <span className="font-medium text-[#0B1B33]">Subjudul Utama (Hero)</span>
+                    <textarea
+                      rows={2}
+                      value={settingsDraft.heroSubheadline}
+                      onChange={(e) =>
+                        setSettingsDraft((s) => ({ ...s, heroSubheadline: e.target.value }))
+                      }
+                      className="mt-1 w-full resize-none rounded-lg border border-[#CBD5E1] px-3 py-2 text-sm text-[#0B1B33]"
+                    />
+                  </label>
+
+                  <label className="block text-sm">
+                    <span className="font-medium text-[#0B1B33]">
+                      Kalimat Pembuka Pesan Otomatis WhatsApp
+                    </span>
+                    <textarea
+                      rows={2}
+                      value={settingsDraft.greetingText}
+                      onChange={(e) =>
+                        setSettingsDraft((s) => ({ ...s, greetingText: e.target.value }))
+                      }
+                      className="mt-1 w-full resize-none rounded-lg border border-[#CBD5E1] px-3 py-2 text-sm text-[#0B1B33]"
+                    />
+                  </label>
+
+                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                    <label className="block text-sm">
+                      <span className="font-medium text-[#0B1B33]">Jam Operasional</span>
+                      <input
+                        type="text"
+                        value={settingsDraft.operatingHours}
+                        onChange={(e) =>
+                          setSettingsDraft((s) => ({ ...s, operatingHours: e.target.value }))
+                        }
+                        className="mt-1 w-full rounded-lg border border-[#CBD5E1] px-3 py-2 text-sm text-[#0B1B33]"
+                      />
+                    </label>
+                    <label className="block text-sm">
+                      <span className="font-medium text-[#0B1B33]">Cakupan Layanan</span>
+                      <input
+                        type="text"
+                        value={settingsDraft.locationNote}
+                        onChange={(e) =>
+                          setSettingsDraft((s) => ({ ...s, locationNote: e.target.value }))
+                        }
+                        className="mt-1 w-full rounded-lg border border-[#CBD5E1] px-3 py-2 text-sm text-[#0B1B33]"
+                      />
+                    </label>
+                  </div>
+
+                  <label className="flex items-start gap-2.5 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-3.5 text-sm cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={settingsDraft.requireReviewApproval}
+                      onChange={(e) =>
+                        setSettingsDraft((s) => ({
+                          ...s,
+                          requireReviewApproval: e.target.checked,
+                        }))
+                      }
+                      className="mt-0.5 h-4 w-4 rounded border-[#CBD5E1]"
+                    />
+                    <span>
+                      <strong className="font-semibold text-[#0B1B33]">
+                        Moderasi Ulasan (Anti-Spam)
+                      </strong>
+                      <span className="block text-xs text-[#52607A]">
+                        Ulasan baru akan menunggu persetujuan admin di tab Ulasan sebelum tampil
+                        publik.
+                      </span>
+                    </span>
+                  </label>
+
+                  <div className="flex flex-wrap items-center gap-3 border-t border-[#E2E8F0] pt-4">
+                    <button
+                      type="submit"
+                      disabled={busy}
+                      className="inline-flex min-h-10 items-center gap-2 rounded-lg bg-[#071A36] px-5 py-2 text-sm font-semibold text-white hover:bg-[#0C2850] disabled:opacity-60 cursor-pointer"
+                    >
+                      <Check className="h-4 w-4 text-[#F2C450]" />
+                      <span>{busy ? 'Menyimpan...' : 'Simpan Pengaturan'}</span>
+                    </button>
+                    <a
+                      href={testWaUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex min-h-10 items-center gap-1.5 rounded-lg border border-[#CBD5E1] px-4 py-2 text-sm font-medium text-[#0B1B33] hover:bg-[#F8FAFC]"
+                    >
+                      <span>Uji Link WhatsApp</span>
+                      <ExternalLink className="h-3.5 w-3.5" />
+                    </a>
+                  </div>
+                </form>
+              )}
+
+              {/* TAB: BACKUP & GITHUB */}
+              {activeTab === 'backup' && (
+                <div className="max-w-2xl space-y-6">
+                  <div className="space-y-3 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-5">
+                    <h3 className="font-display text-base font-bold text-[#0B1B33]">
+                      Cadangkan & Pulihkan Seluruh Data Website
+                    </h3>
+                    <p className="text-sm leading-relaxed text-[#4E5E77]">
+                      Ekspor katalog, portofolio, FAQ, kebijakan resmi, dan ulasan ke file JSON.
+                      Password admin serta kontak pelanggan tetap aman terpisah.
+                    </p>
+                    <div className="flex flex-wrap items-center gap-3 pt-1">
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handleSeedToFirebase()}
+                        className="inline-flex min-h-10 items-center gap-2 rounded-lg bg-[#B38118] px-4 py-2 text-sm font-semibold text-white hover:bg-[#966C13] disabled:opacity-60 cursor-pointer"
+                      >
+                        <Upload className="h-4 w-4" />
+                        <span>Sinkronkan Katalog ke Firebase</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleExport()}
+                        className="inline-flex min-h-10 items-center gap-2 rounded-lg bg-[#071A36] px-4 py-2 text-sm font-semibold text-white hover:bg-[#0C2850] cursor-pointer"
+                      >
+                        <Download className="h-4 w-4 text-[#F2C450]" />
+                        <span>Unduh Backup JSON</span>
+                      </button>
+                      <input
+                        ref={importInputRef}
+                        type="file"
+                        accept="application/json,.json"
+                        className="hidden"
+                        onChange={(e) => void handleImportFile(e.target.files?.[0])}
+                      />
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => importInputRef.current?.click()}
+                        className="inline-flex min-h-10 items-center gap-2 rounded-lg border border-[#CBD5E1] bg-white px-4 py-2 text-sm font-medium text-[#0B1B33] hover:bg-[#F1F5F9] cursor-pointer"
+                      >
+                        <Upload className="h-4 w-4" />
+                        <span>Impor Backup JSON</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handleResetCatalog()}
+                        className="inline-flex min-h-10 items-center gap-1.5 text-sm font-medium text-[#991B1B] hover:underline cursor-pointer"
+                      >
+                        <RotateCcw className="h-4 w-4" />
+                        <span>Reset Default</span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}

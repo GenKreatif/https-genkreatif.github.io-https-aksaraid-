@@ -1,0 +1,6 @@
+{
+  "name": "AKSARA.ID — Katalog & Pemesanan WhatsApp",
+  "description": "Website penjualan layanan penulisan, akademik, desain presentasi, dan produk digital AKSARA.ID yang terhubung langsung ke WhatsApp dengan pesan otomatis.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
