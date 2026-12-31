@@ -26,6 +26,7 @@ import {
   formatDisplayPhone,
   formatRupiah,
   generateOrderCode,
+  triggerWhatsAppLink,
 } from '../utils/whatsapp';
 
 interface CartDrawerProps {
@@ -41,6 +42,7 @@ interface CartDrawerProps {
   onClearCart: () => void;
   onOrderSubmitted: (order: SavedOrder) => void;
   onTrackOrder?: (orderCode: string) => void;
+  onOpenMyOrders?: () => void;
 }
 
 const PAYMENT_OPTIONS: PaymentMethod[] = ['Transfer Bank', 'QRIS', 'E-Wallet'];
@@ -58,6 +60,7 @@ export function CartDrawer({
   onClearCart,
   onOrderSubmitted,
   onTrackOrder,
+  onOpenMyOrders,
 }: CartDrawerProps) {
   const [customer, setCustomer] = useState<CustomerOrderInfo>({
     name: currentUser?.displayName || '',
@@ -122,17 +125,37 @@ export function CartDrawer({
   };
 
   const handleCheckoutSubmit = async () => {
-    if (!currentUser) {
-      await handleGoogleSignIn();
-      return;
-    }
-    const finalName = customer.name.trim() || currentUser.displayName || '';
-    if (!finalName) {
-      setNameError('Mohon isi nama Anda terlebih dahulu sebelum membuat pesanan.');
-      return;
-    }
     setNameError('');
     setSyncError('');
+    let activeUser = currentUser;
+    if (!activeUser) {
+      setSigningIn(true);
+      try {
+        const user = (await onSignInCustomer()) as
+          | { uid?: string; email?: string | null; displayName?: string | null }
+          | undefined;
+        if (user?.displayName && !customer.name.trim()) {
+          setCustomer((c) => ({ ...c, name: user.displayName || '' }));
+        }
+        activeUser = {
+          uid: user?.uid || 'google-user',
+          email: user?.email ?? null,
+          displayName: user?.displayName ?? null,
+        };
+      } catch (err: unknown) {
+        setSyncError(
+          extractFriendlyError(
+            err,
+            'Gagal login dengan Google. Anda tetap bisa klik "Kirim ke WA tanpa login" di bawah.'
+          )
+        );
+        return;
+      } finally {
+        setSigningIn(false);
+      }
+    }
+
+    const finalName = customer.name.trim() || activeUser?.displayName || 'Pelanggan';
     setSubmitting(true);
 
     try {
@@ -151,11 +174,12 @@ export function CartDrawer({
       onOrderSubmitted(serverOrder);
       setShowReceipt(true);
       setOrderCode(generateOrderCode());
+      triggerWhatsAppLink(serverOrder.waUrl);
     } catch (err: unknown) {
       setSyncError(
         extractFriendlyError(
           err,
-          'Gagal mencatat pesanan ke antrian server. Silakan coba lagi.'
+          'Gagal mencatat pesanan ke Pesanan Saya. Silakan coba lagi.'
         )
       );
     } finally {
@@ -295,6 +319,18 @@ export function CartDrawer({
                   {copied ? <Check className="h-4 w-4 text-[#16A34A]" /> : <Copy className="h-4 w-4" />}
                   <span>{copied ? 'Pesan Tersalin' : 'Salin Teks Pesanan'}</span>
                 </button>
+                {onOpenMyOrders && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onOpenMyOrders();
+                    }}
+                    className="inline-flex min-h-10 items-center justify-center gap-2 rounded-lg border border-[#0B1B33] px-4 py-2 text-sm font-semibold text-[#0B1B33] hover:bg-[#F8FAFC] cursor-pointer"
+                  >
+                    <span>Lihat di Pesanan Saya</span>
+                  </button>
+                )}
                 {onTrackOrder && (
                   <button
                     type="button"
@@ -302,7 +338,7 @@ export function CartDrawer({
                       onClose();
                       onTrackOrder(activeReceipt.code);
                     }}
-                    className="inline-flex min-h-10 items-center justify-center gap-2 rounded-lg border border-[#0B1B33] px-4 py-2 text-sm font-semibold text-[#0B1B33] hover:bg-[#F8FAFC] cursor-pointer"
+                    className="inline-flex min-h-10 items-center justify-center gap-2 rounded-lg border border-[#CBD5E1] px-4 py-2 text-sm font-medium text-[#0B1B33] hover:bg-[#F8FAFC] cursor-pointer"
                   >
                     <span>Lacak Status ({activeReceipt.code})</span>
                   </button>
@@ -529,8 +565,9 @@ export function CartDrawer({
               </p>
             ) : (
               <p className="text-xs text-[#92400E] bg-[#FFFBEB] border border-[#FDE68A] rounded-lg px-3 py-2">
-                Wajib login dengan Google terlebih dahulu sebelum checkout agar kode lacak & riwayat
-                pesanan tersimpan aman di akun Anda.
+                Saat klik <strong>Checkout &amp; Kirim ke WA</strong>, Anda akan diminta login Google
+                sebentar agar pesanan otomatis terdaftar di <strong>Pesanan Saya</strong> dan bisa
+                di-ACC server.
               </p>
             )}
             {syncError && (
@@ -542,32 +579,41 @@ export function CartDrawer({
                 {formatRupiah(total)}
               </span>
             </div>
-            {currentUser ? (
-              <button
-                type="button"
-                disabled={submitting}
-                onClick={() => void handleCheckoutSubmit()}
-                className="flex min-h-11 w-full items-center justify-center gap-2 rounded-lg bg-[#16A34A] px-5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#15803D] disabled:opacity-60 cursor-pointer"
-              >
-                <MessageCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
-                <span>
-                  {submitting
-                    ? 'Membuat Kode Pesanan...'
-                    : 'Buat Pesanan & Dapatkan Kode Lacak'}
-                </span>
-              </button>
-            ) : (
-              <button
-                type="button"
-                disabled={signingIn}
-                onClick={() => void handleGoogleSignIn()}
-                className="flex min-h-11 w-full items-center justify-center gap-2 rounded-lg bg-[#071A36] px-5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#0C2850] disabled:opacity-60 cursor-pointer"
-              >
-                <LogIn className="h-4 w-4 shrink-0 text-[#F2C450]" aria-hidden="true" />
-                <span>
-                  {signingIn ? 'Membuka Google...' : 'Login dengan Google untuk Checkout'}
-                </span>
-              </button>
+            <button
+              type="button"
+              disabled={submitting || signingIn}
+              onClick={() => void handleCheckoutSubmit()}
+              className="flex min-h-11 w-full items-center justify-center gap-2 rounded-lg bg-[#16A34A] px-5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#15803D] disabled:opacity-60 cursor-pointer"
+            >
+              <MessageCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
+              <span>
+                {signingIn
+                  ? 'Membuka Google...'
+                  : submitting
+                    ? 'Mencatat & Membuka WA...'
+                    : 'Checkout & Kirim ke WA'}
+              </span>
+            </button>
+            {!currentUser && (
+              <div className="flex flex-col items-center gap-1 pt-0.5">
+                <a
+                  href={waUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-xs font-medium text-[#52607A] underline underline-offset-4 hover:text-[#0B1B33]"
+                >
+                  Atau kirim langsung ke WA tanpa login (tidak tercatat di Pesanan Saya)
+                </a>
+                <button
+                  type="button"
+                  disabled={signingIn}
+                  onClick={() => void handleGoogleSignIn()}
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-[#0B1B33] hover:text-[#B38118] cursor-pointer"
+                >
+                  <LogIn className="h-3 w-3" aria-hidden="true" />
+                  <span>Login Google dulu</span>
+                </button>
+              </div>
             )}
           </div>
         )}

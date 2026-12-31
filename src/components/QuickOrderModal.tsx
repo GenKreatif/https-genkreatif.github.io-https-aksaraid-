@@ -5,7 +5,6 @@ import {
   Copy,
   ImagePlus,
   Link2,
-  LogIn,
   MessageCircle,
   Minus,
   Plus,
@@ -24,6 +23,7 @@ import {
   formatDisplayPhone,
   formatRupiah,
   generateOrderCode,
+  triggerWhatsAppLink,
 } from '../utils/whatsapp';
 import { ProductArtwork } from './ProductArtwork';
 import {
@@ -43,6 +43,7 @@ interface QuickOrderModalProps {
   onOrderClick?: (productId: string) => void;
   onOrderSubmitted?: (order: SavedOrder) => void;
   onTrackOrder?: (orderCode: string) => void;
+  onOpenMyOrders?: () => void;
   onStoreChange: (nextStore: StorefrontPayload) => void;
 }
 
@@ -57,6 +58,7 @@ export function QuickOrderModal({
   onOrderClick,
   onOrderSubmitted,
   onTrackOrder,
+  onOpenMyOrders,
   onStoreChange,
 }: QuickOrderModalProps) {
   const [activeTab, setActiveTab] = useState<'order' | 'reviews'>(initialTab);
@@ -106,22 +108,35 @@ export function QuickOrderModal({
 
   const handleInstantOrder = async () => {
     setOrderError('');
-    if (!currentUser) {
+    let activeUser = currentUser;
+    if (!activeUser) {
       setSigningIn(true);
       try {
-        const user = (await onSignInCustomer()) as { displayName?: string | null } | undefined;
+        const user = (await onSignInCustomer()) as
+          | { uid?: string; email?: string | null; displayName?: string | null }
+          | undefined;
         if (user?.displayName && !customerName.trim()) {
           setCustomerName(user.displayName);
         }
+        activeUser = {
+          uid: user?.uid || 'google-user',
+          email: user?.email ?? null,
+          displayName: user?.displayName ?? null,
+        };
       } catch (err: unknown) {
-        setOrderError(extractFriendlyError(err, 'Gagal login dengan Google.'));
+        setOrderError(
+          extractFriendlyError(
+            err,
+            'Gagal login dengan Google. Anda tetap bisa klik "Kirim ke WA tanpa login" di bawah.'
+          )
+        );
+        return;
       } finally {
         setSigningIn(false);
       }
-      return;
     }
 
-    const finalName = customerName.trim() || currentUser.displayName || 'Pelanggan';
+    const finalName = customerName.trim() || activeUser?.displayName || 'Pelanggan';
     setOrderSubmitting(true);
     try {
       const saved = await submitServerOrder({
@@ -134,10 +149,11 @@ export function QuickOrderModal({
       });
       setPlacedOrder(saved);
       onOrderSubmitted?.(saved);
+      triggerWhatsAppLink(saved.waUrl);
     } catch (err: unknown) {
       onOrderClick?.(product.id);
       setOrderError(
-        extractFriendlyError(err, 'Gagal membuat pesanan antrian. Silakan coba lagi.')
+        extractFriendlyError(err, 'Gagal mencatat pesanan ke Pesanan Saya. Silakan coba lagi.')
       );
     } finally {
       setOrderSubmitting(false);
@@ -509,11 +525,23 @@ export function QuickOrderModal({
                         <MessageCircle className="h-4 w-4 shrink-0" />
                         <span>Kirim ke WhatsApp</span>
                       </a>
+                      {onOpenMyOrders && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onClose();
+                            onOpenMyOrders();
+                          }}
+                          className="inline-flex min-h-10 items-center justify-center rounded-lg border border-[#0B1B33] bg-white px-4 py-2 text-sm font-semibold text-[#0B1B33] hover:bg-[#F8FAFC] whitespace-nowrap cursor-pointer"
+                        >
+                          Pesanan Saya
+                        </button>
+                      )}
                       {onTrackOrder && (
                         <button
                           type="button"
                           onClick={() => onTrackOrder(placedOrder.code)}
-                          className="inline-flex min-h-10 items-center justify-center rounded-lg border border-[#0B1B33] bg-white px-4 py-2 text-sm font-semibold text-[#0B1B33] hover:bg-[#F8FAFC] whitespace-nowrap cursor-pointer"
+                          className="inline-flex min-h-10 items-center justify-center rounded-lg border border-[#CBD5E1] bg-white px-4 py-2 text-sm font-semibold text-[#0B1B33] hover:bg-[#F8FAFC] whitespace-nowrap cursor-pointer"
                         >
                           Lacak Status
                         </button>
@@ -524,8 +552,9 @@ export function QuickOrderModal({
                   <div className="space-y-2.5 pt-1">
                     {!currentUser && (
                       <p className="rounded-lg border border-[#FDE68A] bg-[#FFFBEB] px-3 py-2 text-xs text-[#92400E]">
-                        Login dengan akun Google diperlukan sebelum memesan agar Anda menerima kode
-                        lacak rahasia & pesanan masuk antrian ACC admin.
+                        Saat klik <strong>Pesan &amp; Kirim ke WA</strong>, Anda akan diminta login
+                        Google sebentar agar pesanan otomatis terdaftar di <strong>Pesanan Saya</strong>{' '}
+                        dan bisa di-ACC server.
                       </p>
                     )}
                     {orderError && (
@@ -536,29 +565,16 @@ export function QuickOrderModal({
                         type="button"
                         disabled={!product.inStock || orderSubmitting || signingIn}
                         onClick={() => void handleInstantOrder()}
-                        className={`inline-flex min-h-11 flex-1 items-center justify-center gap-2 rounded-lg px-5 py-2.5 text-sm font-semibold text-white transition-colors disabled:opacity-60 whitespace-nowrap cursor-pointer ${
-                          currentUser
-                            ? 'bg-[#16A34A] hover:bg-[#15803D]'
-                            : 'bg-[#071A36] hover:bg-[#0C2850]'
-                        }`}
+                        className="inline-flex min-h-11 flex-1 items-center justify-center gap-2 rounded-lg bg-[#16A34A] px-5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#15803D] disabled:opacity-60 whitespace-nowrap cursor-pointer"
                       >
-                        {currentUser ? (
-                          <>
-                            <MessageCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
-                            <span>
-                              {orderSubmitting
-                                ? 'Membuat Antrian...'
-                                : 'Pesan & Dapatkan Kode Lacak'}
-                            </span>
-                          </>
-                        ) : (
-                          <>
-                            <LogIn className="h-4 w-4 shrink-0 text-[#F2C450]" aria-hidden="true" />
-                            <span>
-                              {signingIn ? 'Membuka Google...' : 'Login Google untuk Pesan'}
-                            </span>
-                          </>
-                        )}
+                        <MessageCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
+                        <span>
+                          {signingIn
+                            ? 'Membuka Google...'
+                            : orderSubmitting
+                              ? 'Mencatat & Membuka WA...'
+                              : 'Pesan & Kirim ke WA'}
+                        </span>
                       </button>
                       <button
                         type="button"
@@ -573,6 +589,17 @@ export function QuickOrderModal({
                         <span>{product.inStock ? 'Tambah ke Keranjang' : 'Stok Habis'}</span>
                       </button>
                     </div>
+                    {!currentUser && product.inStock && (
+                      <a
+                        href={waUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        onClick={() => onOrderClick?.(product.id)}
+                        className="block text-center text-xs font-medium text-[#52607A] underline underline-offset-4 hover:text-[#0B1B33]"
+                      >
+                        Atau kirim langsung ke WA tanpa login (tidak tercatat di Pesanan Saya)
+                      </a>
+                    )}
                   </div>
                 )}
               </div>

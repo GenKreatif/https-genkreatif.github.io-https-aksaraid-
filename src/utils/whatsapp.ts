@@ -127,3 +127,18 @@ export function buildWhatsAppUrl(phone: string, message: string): string {
   const sanitized = sanitizePhone(phone);
   return `https://wa.me/${sanitized}?text=${encodeURIComponent(message)}`;
 }
+
+export function triggerWhatsAppLink(url: string): void {
+  try {
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.target = '_blank';
+    anchor.rel = 'noopener noreferrer';
+    anchor.style.display = 'none';
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+  } catch {
+    // Receipt always renders an explicit clickable WhatsApp link as fallback
+  }
+}

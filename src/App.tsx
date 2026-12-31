@@ -848,6 +848,7 @@ export default function App() {
             closeProductModal();
             setTrackState({ open: true, code: orderCode });
           }}
+          onOpenMyOrders={() => setIsMyOrdersOpen(true)}
           onStoreChange={handleStoreUpdate}
         />
       )}
@@ -874,6 +875,7 @@ export default function App() {
             });
         }}
         onTrackOrder={(orderCode) => setTrackState({ open: true, code: orderCode })}
+        onOpenMyOrders={() => setIsMyOrdersOpen(true)}
       />
 
       {/* Dedicated Real-Time Pesanan Saya Drawer */}

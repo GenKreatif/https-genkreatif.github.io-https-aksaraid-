@@ -7,6 +7,7 @@ import {
   ImagePlus,
   Lock,
   LogOut,
+  MessageCircle,
   Pencil,
   Plus,
   RefreshCw,
@@ -28,6 +29,7 @@ import type {
   StoreSettings,
 } from '../types';
 import {
+  confirmAllQueuedOrders,
   createCategory,
   createPortfolioItem,
   createProduct,
@@ -44,6 +46,7 @@ import {
   resetCatalog,
   seedInitialCatalogToFirebase,
   signInAdminWithGoogle,
+  subscribeAdminOrders,
   updateContentDocs,
   updateOrderStatus,
   updateProduct,
@@ -209,6 +212,10 @@ export function AdminPanelModal({
   const [orders, setOrders] = useState<SavedOrder[]>([]);
   const [ordersLoading, setOrdersLoading] = useState(false);
   const [updatingOrderCode, setUpdatingOrderCode] = useState<string | null>(null);
+  const [bulkConfirming, setBulkConfirming] = useState(false);
+  const [orderStatusFilter, setOrderStatusFilter] = useState<
+    'Semua' | 'Dalam Antrian' | 'Di-ACC' | 'Diproses' | 'Selesai' | 'Dibatalkan'
+  >('Semua');
   const [orderFeedback, setOrderFeedback] = useState<{
     type: 'ok' | 'err';
     text: string;
@@ -237,25 +244,29 @@ export function AdminPanelModal({
   }, [store.products.length, token]);
 
   useEffect(() => {
-    if (!token || activeTab !== 'orders') return;
+    if (!token) {
+      setOrders([]);
+      return;
+    }
     let active = true;
     setOrdersLoading(true);
-    fetchAdminOrders(token)
-      .then((res) => {
-        if (active) setOrders(res.orders);
-      })
-      .catch((err: unknown) => {
-        if (active) {
-          showNotice('err', extractFriendlyError(err, 'Gagal memuat pesanan.'));
-        }
-      })
-      .finally(() => {
-        if (active) setOrdersLoading(false);
-      });
+    const unsubscribe = subscribeAdminOrders(
+      (list) => {
+        if (!active) return;
+        setOrders(list);
+        setOrdersLoading(false);
+      },
+      (err: unknown) => {
+        if (!active) return;
+        setOrdersLoading(false);
+        showNotice('err', extractFriendlyError(err, 'Gagal memuat pesanan.'));
+      }
+    );
     return () => {
       active = false;
+      unsubscribe();
     };
-  }, [token, activeTab]);
+  }, [token]);
 
   useEffect(() => {
     if (!token || activeTab !== 'reviews') return;
@@ -607,6 +618,28 @@ export function AdminPanelModal({
     }
   };
 
+  const handleConfirmAllQueued = async () => {
+    if (!token) return;
+    setBulkConfirming(true);
+    setOrderFeedback(null);
+    try {
+      const res = await confirmAllQueuedOrders(token);
+      setOrders(res.orders);
+      const okMsg =
+        res.confirmedCount > 0
+          ? `Berhasil mengonfirmasi (ACC) ${res.confirmedCount} pesanan sekaligus!`
+          : 'Tidak ada pesanan yang menunggu antrian.';
+      setOrderFeedback({ type: 'ok', text: okMsg });
+      showNotice('ok', okMsg);
+    } catch (err: unknown) {
+      const errMsg = extractFriendlyError(err, 'Gagal mengonfirmasi semua pesanan.');
+      setOrderFeedback({ type: 'err', text: errMsg });
+      showNotice('err', errMsg);
+    } finally {
+      setBulkConfirming(false);
+    }
+  };
+
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!token) return;
@@ -788,7 +821,19 @@ export function AdminPanelModal({
                     { id: 'portfolio', label: `Portofolio (${store.portfolio.length})` },
                     { id: 'content', label: 'FAQ & Legal' },
                     { id: 'reviews', label: 'Ulasan' },
-                    { id: 'orders', label: 'Pesanan' },
+                    {
+                      id: 'orders',
+                      label: (() => {
+                        const queuedCount = orders.filter(
+                          (o) => o.status === 'Dalam Antrian' || o.status === 'Baru'
+                        ).length;
+                        return queuedCount > 0
+                          ? `Pesanan (${queuedCount})`
+                          : orders.length > 0
+                            ? `Pesanan (${orders.length})`
+                            : 'Pesanan';
+                      })(),
+                    },
                     { id: 'settings', label: 'Kontak & WA' },
                     { id: 'backup', label: 'Backup' },
                   ] as { id: AdminTab; label: string }[]
@@ -1640,155 +1685,253 @@ export function AdminPanelModal({
               )}
 
               {/* TAB: ORDERS */}
-              {activeTab === 'orders' && (
-                <div className="space-y-4">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <p className="text-xs text-[#4E5E77]">
-                      Klik <strong>ACC Pesanan</strong> untuk mengonfirmasi antrian agar status
-                      pembeli langsung berubah di menu <strong>Pesanan Saya</strong>.
-                    </p>
-                    <button
-                      type="button"
-                      disabled={ordersLoading}
-                      onClick={() => void handleRefreshOrders()}
-                      className="inline-flex min-h-8 items-center gap-1.5 rounded-lg border border-[#CBD5E1] bg-white px-3 py-1 text-xs font-medium text-[#0B1B33] hover:bg-[#F8FAFC] disabled:opacity-60 cursor-pointer whitespace-nowrap"
-                    >
-                      <RefreshCw
-                        className={`h-3.5 w-3.5 ${ordersLoading ? 'animate-spin' : ''}`}
-                        aria-hidden="true"
-                      />
-                      <span>Muat Ulang Pesanan</span>
-                    </button>
-                  </div>
+              {activeTab === 'orders' && (() => {
+                const normalizeOrdStatus = (st: OrderStatus) =>
+                  st === 'Baru' ? 'Dalam Antrian' : st;
+                const queuedOrders = orders.filter(
+                  (o) => normalizeOrdStatus(o.status) === 'Dalam Antrian'
+                );
+                const statusCounts: Record<
+                  'Semua' | 'Dalam Antrian' | 'Di-ACC' | 'Diproses' | 'Selesai' | 'Dibatalkan',
+                  number
+                > = {
+                  Semua: orders.length,
+                  'Dalam Antrian': queuedOrders.length,
+                  'Di-ACC': orders.filter((o) => normalizeOrdStatus(o.status) === 'Di-ACC').length,
+                  Diproses: orders.filter((o) => normalizeOrdStatus(o.status) === 'Diproses').length,
+                  Selesai: orders.filter((o) => normalizeOrdStatus(o.status) === 'Selesai').length,
+                  Dibatalkan: orders.filter((o) => normalizeOrdStatus(o.status) === 'Dibatalkan').length,
+                };
+                const filteredOrders =
+                  orderStatusFilter === 'Semua'
+                    ? orders
+                    : orders.filter((o) => normalizeOrdStatus(o.status) === orderStatusFilter);
 
-                  {orderFeedback && (
-                    <div
-                      className={`rounded-lg border px-3.5 py-2.5 text-xs font-medium ${
-                        orderFeedback.type === 'ok'
-                          ? 'border-[#BBF7D0] bg-[#F0FDF4] text-[#15803D]'
-                          : 'border-[#FECACA] bg-[#FEF2F2] text-[#B91C1C]'
-                      }`}
-                    >
-                      {orderFeedback.text}
-                    </div>
-                  )}
-
-                  {ordersLoading ? (
-                    <p className="py-10 text-center text-sm text-[#52607A]">
-                      Memuat daftar pesanan...
-                    </p>
-                  ) : orders.length === 0 ? (
-                    <div className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] px-6 py-12 text-center">
-                      <p className="font-display text-sm font-semibold text-[#0B1B33]">
-                        Belum ada pesanan masuk
+                return (
+                  <div className="space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <p className="text-xs text-[#4E5E77]">
+                        Setiap pesanan masuk otomatis secara real-time. Klik{' '}
+                        <strong>ACC Pesanan</strong> atau <strong>ACC Semua Antrian</strong> agar
+                        status pembeli langsung berubah di menu <strong>Pesanan Saya</strong>.
                       </p>
-                    </div>
-                  ) : (
-                    <ul className="space-y-3">
-                      {orders.map((order) => {
-                        const isQueued =
-                          order.status === 'Dalam Antrian' || order.status === 'Baru';
-                        const isAcc = order.status === 'Di-ACC';
-                        const isProcessing = order.status === 'Diproses';
-                        const isUpdating = updatingOrderCode === order.code;
-                        return (
-                          <li
-                            key={order.code}
-                            className={`rounded-xl border p-4 ${
-                              isQueued
-                                ? 'border-[#F59E0B]/60 bg-[#FFFBEB]/60'
-                                : 'border-[#E2E8F0] bg-white'
-                            }`}
+                      <div className="flex flex-wrap items-center gap-2">
+                        {queuedOrders.length > 0 && (
+                          <button
+                            type="button"
+                            disabled={bulkConfirming || ordersLoading}
+                            onClick={() => void handleConfirmAllQueued()}
+                            className="inline-flex min-h-8 items-center gap-1.5 rounded-lg bg-[#16A34A] px-3 py-1 text-xs font-semibold text-white hover:bg-[#15803D] disabled:opacity-60 cursor-pointer whitespace-nowrap"
                           >
-                            <div className="flex flex-wrap items-start justify-between gap-3">
-                              <div>
-                                <p className="font-display text-sm font-bold text-[#0B1B33] tabular-nums">
-                                  {order.code} · {order.customerName}
-                                </p>
-                                <p className="mt-0.5 text-xs text-[#52607A]">
-                                  {order.createdAt} · {order.paymentMethod}
-                                  {order.customerPhone ? ` · ${order.customerPhone}` : ''}
-                                  {order.buyerEmail ? ` · ${order.buyerEmail}` : ''}
-                                </p>
-                              </div>
-                              <div className="flex flex-wrap items-center gap-2">
-                                <span className="font-display text-sm font-bold tabular-nums text-[#0B1B33]">
-                                  {formatRupiah(order.total)}
-                                </span>
-                                {isQueued && (
-                                  <button
-                                    type="button"
-                                    disabled={isUpdating}
-                                    onClick={() =>
-                                      void handleOrderStatusChange(order.code, 'Di-ACC')
-                                    }
-                                    className="inline-flex min-h-8 items-center gap-1 rounded-md bg-[#16A34A] px-3 py-1 text-xs font-semibold text-white hover:bg-[#15803D] disabled:opacity-60 cursor-pointer whitespace-nowrap"
-                                  >
-                                    <Check className="h-3.5 w-3.5" />
-                                    <span>{isUpdating ? 'Menyimpan...' : 'ACC Pesanan'}</span>
-                                  </button>
-                                )}
-                                {isAcc && (
-                                  <button
-                                    type="button"
-                                    disabled={isUpdating}
-                                    onClick={() =>
-                                      void handleOrderStatusChange(order.code, 'Diproses')
-                                    }
-                                    className="inline-flex min-h-8 items-center gap-1 rounded-md bg-[#1D4ED8] px-3 py-1 text-xs font-semibold text-white hover:bg-[#1E40AF] disabled:opacity-60 cursor-pointer whitespace-nowrap"
-                                  >
-                                    <span>{isUpdating ? 'Menyimpan...' : 'Mulai Proses'}</span>
-                                  </button>
-                                )}
-                                {isProcessing && (
-                                  <button
-                                    type="button"
-                                    disabled={isUpdating}
-                                    onClick={() =>
-                                      void handleOrderStatusChange(order.code, 'Selesai')
-                                    }
-                                    className="inline-flex min-h-8 items-center gap-1 rounded-md bg-[#15803D] px-3 py-1 text-xs font-semibold text-white hover:bg-[#166534] disabled:opacity-60 cursor-pointer whitespace-nowrap"
-                                  >
-                                    <Check className="h-3.5 w-3.5" />
-                                    <span>{isUpdating ? 'Menyimpan...' : 'Tandai Selesai'}</span>
-                                  </button>
-                                )}
-                                <select
-                                  disabled={isUpdating}
-                                  value={order.status}
-                                  onChange={(e) =>
-                                    void handleOrderStatusChange(
-                                      order.code,
-                                      e.target.value as OrderStatus
-                                    )
-                                  }
-                                  className="rounded-md border border-[#CBD5E1] bg-white px-2.5 py-1 text-xs font-medium text-[#0B1B33] disabled:opacity-60"
-                                >
-                                  {ORDER_STATUSES.map((st) => (
-                                    <option key={st} value={st}>
-                                      {st}
-                                    </option>
-                                  ))}
-                                </select>
-                              </div>
-                            </div>
-                            <ul className="mt-3 space-y-1 border-t border-[#EDF1F7] pt-2.5 text-xs text-[#4E5E77]">
-                              {order.items.map((it, idx) => (
-                                <li key={`${order.code}-${idx}`} className="flex justify-between gap-4">
-                                  <span>
-                                    {it.quantity}x {it.name}
+                            <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>
+                              {bulkConfirming
+                                ? 'Mengonfirmasi...'
+                                : `ACC Semua Antrian (${queuedOrders.length})`}
+                            </span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={ordersLoading}
+                          onClick={() => void handleRefreshOrders()}
+                          className="inline-flex min-h-8 items-center gap-1.5 rounded-lg border border-[#CBD5E1] bg-white px-3 py-1 text-xs font-medium text-[#0B1B33] hover:bg-[#F8FAFC] disabled:opacity-60 cursor-pointer whitespace-nowrap"
+                        >
+                          <RefreshCw
+                            className={`h-3.5 w-3.5 ${ordersLoading ? 'animate-spin' : ''}`}
+                            aria-hidden="true"
+                          />
+                          <span>Muat Ulang</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    {orders.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {(
+                          [
+                            'Semua',
+                            'Dalam Antrian',
+                            'Di-ACC',
+                            'Diproses',
+                            'Selesai',
+                            'Dibatalkan',
+                          ] as const
+                        ).map((st) => {
+                          const isActive = orderStatusFilter === st;
+                          return (
+                            <button
+                              key={st}
+                              type="button"
+                              onClick={() => setOrderStatusFilter(st)}
+                              className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                                isActive
+                                  ? 'border-[#071A36] bg-[#071A36] text-white'
+                                  : 'border-[#E2E8F0] bg-white text-[#4E5E77] hover:border-[#CBD5E1] hover:text-[#0B1B33]'
+                              }`}
+                            >
+                              <span>{st}</span>
+                              <span
+                                className={`tabular-nums text-[10px] font-bold ${
+                                  isActive ? 'text-[#F2C450]' : 'text-[#64748B]'
+                                }`}
+                              >
+                                {statusCounts[st]}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {orderFeedback && (
+                      <div
+                        className={`rounded-lg border px-3.5 py-2.5 text-xs font-medium ${
+                          orderFeedback.type === 'ok'
+                            ? 'border-[#BBF7D0] bg-[#F0FDF4] text-[#15803D]'
+                            : 'border-[#FECACA] bg-[#FEF2F2] text-[#B91C1C]'
+                        }`}
+                      >
+                        {orderFeedback.text}
+                      </div>
+                    )}
+
+                    {ordersLoading ? (
+                      <p className="py-10 text-center text-sm text-[#52607A]">
+                        Memuat daftar pesanan...
+                      </p>
+                    ) : filteredOrders.length === 0 ? (
+                      <div className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] px-6 py-12 text-center">
+                        <p className="font-display text-sm font-semibold text-[#0B1B33]">
+                          {orders.length === 0
+                            ? 'Belum ada pesanan masuk'
+                            : 'Tidak ada pesanan pada filter ini'}
+                        </p>
+                      </div>
+                    ) : (
+                      <ul className="space-y-3">
+                        {filteredOrders.map((order) => {
+                          const isQueued =
+                            order.status === 'Dalam Antrian' || order.status === 'Baru';
+                          const isAcc = order.status === 'Di-ACC';
+                          const isProcessing = order.status === 'Diproses';
+                          const isUpdating = updatingOrderCode === order.code;
+                          const customerWaUrl = order.customerPhone
+                            ? buildWhatsAppUrl(
+                                order.customerPhone,
+                                `Halo ${order.customerName}, ini dari ${store.settings.storeName}. Pesanan *${order.code}* Anda berstatus: *${normalizeOrdStatus(order.status)}*.`
+                              )
+                            : '';
+                          return (
+                            <li
+                              key={order.code}
+                              className={`rounded-xl border p-4 ${
+                                isQueued
+                                  ? 'border-[#F59E0B]/60 bg-[#FFFBEB]/60'
+                                  : 'border-[#E2E8F0] bg-white'
+                              }`}
+                            >
+                              <div className="flex flex-wrap items-start justify-between gap-3">
+                                <div>
+                                  <p className="font-display text-sm font-bold text-[#0B1B33] tabular-nums">
+                                    {order.code} · {order.customerName}
+                                  </p>
+                                  <p className="mt-0.5 text-xs text-[#52607A]">
+                                    {order.createdAt} · {order.paymentMethod}
+                                    {order.customerPhone ? ` · ${order.customerPhone}` : ''}
+                                    {order.buyerEmail ? ` · ${order.buyerEmail}` : ''}
+                                  </p>
+                                </div>
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="font-display text-sm font-bold tabular-nums text-[#0B1B33]">
+                                    {formatRupiah(order.total)}
                                   </span>
-                                  <span className="tabular-nums">{formatRupiah(it.subtotal)}</span>
-                                </li>
-                              ))}
-                            </ul>
-                          </li>
-                        );
-                      })}
-                    </ul>
-                  )}
-                </div>
-              )}
+                                  {customerWaUrl && (
+                                    <a
+                                      href={customerWaUrl}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="inline-flex min-h-8 items-center gap-1 rounded-md border border-[#16A34A]/40 bg-[#F0FDF4] px-2.5 py-1 text-xs font-semibold text-[#15803D] hover:bg-[#DCFCE7] whitespace-nowrap"
+                                    >
+                                      <MessageCircle className="h-3.5 w-3.5" aria-hidden="true" />
+                                      <span>Chat WA</span>
+                                    </a>
+                                  )}
+                                  {isQueued && (
+                                    <button
+                                      type="button"
+                                      disabled={isUpdating || bulkConfirming}
+                                      onClick={() =>
+                                        void handleOrderStatusChange(order.code, 'Di-ACC')
+                                      }
+                                      className="inline-flex min-h-8 items-center gap-1 rounded-md bg-[#16A34A] px-3 py-1 text-xs font-semibold text-white hover:bg-[#15803D] disabled:opacity-60 cursor-pointer whitespace-nowrap"
+                                    >
+                                      <Check className="h-3.5 w-3.5" />
+                                      <span>{isUpdating ? 'Menyimpan...' : 'ACC Pesanan'}</span>
+                                    </button>
+                                  )}
+                                  {isAcc && (
+                                    <button
+                                      type="button"
+                                      disabled={isUpdating || bulkConfirming}
+                                      onClick={() =>
+                                        void handleOrderStatusChange(order.code, 'Diproses')
+                                      }
+                                      className="inline-flex min-h-8 items-center gap-1 rounded-md bg-[#1D4ED8] px-3 py-1 text-xs font-semibold text-white hover:bg-[#1E40AF] disabled:opacity-60 cursor-pointer whitespace-nowrap"
+                                    >
+                                      <span>{isUpdating ? 'Menyimpan...' : 'Mulai Proses'}</span>
+                                    </button>
+                                  )}
+                                  {isProcessing && (
+                                    <button
+                                      type="button"
+                                      disabled={isUpdating || bulkConfirming}
+                                      onClick={() =>
+                                        void handleOrderStatusChange(order.code, 'Selesai')
+                                      }
+                                      className="inline-flex min-h-8 items-center gap-1 rounded-md bg-[#15803D] px-3 py-1 text-xs font-semibold text-white hover:bg-[#166534] disabled:opacity-60 cursor-pointer whitespace-nowrap"
+                                    >
+                                      <Check className="h-3.5 w-3.5" />
+                                      <span>{isUpdating ? 'Menyimpan...' : 'Tandai Selesai'}</span>
+                                    </button>
+                                  )}
+                                  <select
+                                    disabled={isUpdating || bulkConfirming}
+                                    value={order.status}
+                                    onChange={(e) =>
+                                      void handleOrderStatusChange(
+                                        order.code,
+                                        e.target.value as OrderStatus
+                                      )
+                                    }
+                                    className="rounded-md border border-[#CBD5E1] bg-white px-2.5 py-1 text-xs font-medium text-[#0B1B33] disabled:opacity-60"
+                                  >
+                                    {ORDER_STATUSES.map((st) => (
+                                      <option key={st} value={st}>
+                                        {st}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </div>
+                              </div>
+                              <ul className="mt-3 space-y-1 border-t border-[#EDF1F7] pt-2.5 text-xs text-[#4E5E77]">
+                                {order.items.map((it, idx) => (
+                                  <li key={`${order.code}-${idx}`} className="flex justify-between gap-4">
+                                    <span>
+                                      {it.quantity}x {it.name}
+                                    </span>
+                                    <span className="tabular-nums">{formatRupiah(it.subtotal)}</span>
+                                  </li>
+                                ))}
+                              </ul>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    )}
+                  </div>
+                );
+              })()}
 
               {/* TAB: SETTINGS & OFFICIAL CONTACT */}
               {activeTab === 'settings' && (

@@ -20,6 +20,7 @@ import {
   signInCustomerWithGoogle,
   signOutAdminGoogle,
   subscribeAdminAuth,
+  subscribeAdminOrders,
   subscribeCustomerAuth,
   subscribeMyOrders,
 } from './firebaseStore';
@@ -32,6 +33,7 @@ export {
   signInCustomerWithGoogle,
   signOutAdminGoogle,
   subscribeAdminAuth,
+  subscribeAdminOrders,
   subscribeCustomerAuth,
   subscribeMyOrders,
 };
@@ -168,6 +170,12 @@ export async function updateOrderStatus(
   status: OrderStatus
 ): Promise<{ orders: SavedOrder[] }> {
   return firebaseApi.updateOrderStatus(code, status);
+}
+
+export async function confirmAllQueuedOrders(
+  _token: string
+): Promise<{ confirmedCount: number; orders: SavedOrder[] }> {
+  return firebaseApi.confirmAllQueuedOrders();
 }
 
 export async function exportStoreBackup(_token: string): Promise<Blob> {

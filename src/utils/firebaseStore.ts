@@ -524,6 +524,46 @@ export function subscribeMyOrders(
   );
 }
 
+export function subscribeAdminOrders(
+  onOrders: (orders: SavedOrder[]) => void,
+  onError: (err: unknown) => void
+): Unsubscribe {
+  const q = collection(db, 'orders');
+  return onSnapshot(
+    q,
+    (snap) => {
+      const entries = snap.docs.map((docSnap) =>
+        mapOrderDoc(docSnap.id, docSnap.data() as Record<string, unknown>)
+      );
+      entries.sort((a, b) => b.ms - a.ms);
+      onOrders(entries.map((x) => x.order));
+    },
+    (error) => {
+      const errInfo = {
+        error: error instanceof Error ? error.message : String(error),
+        authInfo: {
+          userId: auth.currentUser?.uid,
+          email: auth.currentUser?.email,
+          emailVerified: auth.currentUser?.emailVerified,
+          isAnonymous: auth.currentUser?.isAnonymous,
+          tenantId: auth.currentUser?.tenantId,
+          providerInfo:
+            auth.currentUser?.providerData.map((provider) => ({
+              providerId: provider.providerId,
+              displayName: provider.displayName,
+              email: provider.email,
+              photoUrl: provider.photoURL,
+            })) || [],
+        },
+        operationType: OperationType.LIST,
+        path: 'orders',
+      };
+      console.error('Firestore Error:', JSON.stringify(errInfo));
+      onError(new Error(JSON.stringify(errInfo)));
+    }
+  );
+}
+
 export const firebaseApi = {
   async fetchStorefront(): Promise<StorefrontPayload> {
     const [config, prodRes] = await Promise.all([
@@ -718,27 +758,29 @@ export const firebaseApi = {
         items: lookupItems,
       });
 
-      // Atomically increment orderCount on each ordered product (only if seeded in Firestore)
-      if (cachedSeedStatus !== false) {
-        const qtyByProduct = new Map<string, number>();
-        for (const item of savedItems) {
-          if (!item.productId) continue;
-          qtyByProduct.set(
-            item.productId,
-            (qtyByProduct.get(item.productId) ?? 0) + item.quantity
-          );
-        }
-        for (const [productId, deltaQty] of qtyByProduct.entries()) {
-          batch.update(doc(db, 'products', productId), {
-            orderCount: increment(Math.min(10000, deltaQty)),
-            updatedAt: serverTimestamp(),
-          });
-        }
-      }
-
       await batch.commit();
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, `orders/${orderCode}`);
+    }
+
+    // Best-effort orderCount increment so a missing/older product doc never blocks order creation
+    if (cachedSeedStatus !== false) {
+      const qtyByProduct = new Map<string, number>();
+      for (const item of savedItems) {
+        if (!item.productId) continue;
+        qtyByProduct.set(
+          item.productId,
+          (qtyByProduct.get(item.productId) ?? 0) + item.quantity
+        );
+      }
+      for (const [productId, deltaQty] of qtyByProduct.entries()) {
+        void updateDoc(doc(db, 'products', productId), {
+          orderCount: increment(Math.min(10000, deltaQty)),
+          updatedAt: serverTimestamp(),
+        }).catch(() => {
+          // Non-blocking counter update
+        });
+      }
     }
 
     return {
@@ -1119,6 +1161,64 @@ export const firebaseApi = {
       handleFirestoreError(error, OperationType.UPDATE, `orders/${cleanCode}`);
     }
     return firebaseApi.fetchAdminOrders();
+  },
+
+  async confirmAllQueuedOrders(): Promise<{ confirmedCount: number; orders: SavedOrder[] }> {
+    let confirmedCount = 0;
+    try {
+      const [ordersSnap, lookupsSnap] = await Promise.all([
+        getDocs(collection(db, 'orders')),
+        getDocs(collection(db, 'orderLookups')),
+      ]);
+      const existingLookups = new Set(lookupsSnap.docs.map((d) => d.id));
+      const queuedDocs = ordersSnap.docs.filter((docSnap) => {
+        const status = String((docSnap.data() as Record<string, unknown>).status || 'Dalam Antrian');
+        return status === 'Dalam Antrian' || status === 'Baru';
+      });
+
+      // Process in chunks of 200 orders (<= 400 writes per batch, under Firestore's 500-op cap)
+      const CHUNK_SIZE = 200;
+      for (let i = 0; i < queuedDocs.length; i += CHUNK_SIZE) {
+        const chunk = queuedDocs.slice(i, i + CHUNK_SIZE);
+        const batch = writeBatch(db);
+        for (const docSnap of chunk) {
+          const orderData = docSnap.data() as Record<string, unknown>;
+          const cleanCode = normalizeOrderCode(String(orderData.code || docSnap.id));
+          const orderRef = doc(db, 'orders', docSnap.id);
+          const lookupRef = doc(db, 'orderLookups', cleanCode);
+          batch.update(orderRef, { status: 'Di-ACC' });
+
+          if (existingLookups.has(cleanCode)) {
+            batch.update(lookupRef, { status: 'Di-ACC' });
+          } else {
+            const rawItems = Array.isArray(orderData.items)
+              ? (orderData.items as { name?: string; quantity?: number; subtotal?: number }[])
+              : [];
+            batch.set(lookupRef, {
+              code: cleanCode,
+              createdAt: serverTimestamp(),
+              status: 'Di-ACC',
+              customerDisplay: maskCustomerName(String(orderData.customerName || 'Pelanggan')),
+              paymentMethod: (orderData.paymentMethod as PaymentMethod) || 'Transfer Bank',
+              deadline: String(orderData.deadline || 'Fleksibel / Konsultasi dulu').slice(0, 120),
+              total: Math.max(0, Number(orderData.total) || 0),
+              items: rawItems.map((it) => ({
+                name: String(it.name || 'Layanan'),
+                quantity: Math.max(1, Math.round(Number(it.quantity) || 1)),
+                subtotal: Math.max(0, Number(it.subtotal) || 0),
+              })),
+            });
+          }
+          confirmedCount += 1;
+        }
+        await batch.commit();
+      }
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, 'orders');
+    }
+
+    const res = await firebaseApi.fetchAdminOrders();
+    return { confirmedCount, orders: res.orders };
   },
 
   async fetchAdminReviews(): Promise<{ reviews: AdminReviewEntry[] }> {

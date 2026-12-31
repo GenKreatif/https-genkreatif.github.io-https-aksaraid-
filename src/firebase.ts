@@ -80,8 +80,26 @@ export function handleFirestoreError(
 
 export function extractFriendlyError(err: unknown, fallback: string): string {
   if (!(err instanceof Error)) return fallback;
+  const rawMsg = err.message || '';
+  const code = (err as { code?: string }).code || '';
+  const combined = `${code} ${rawMsg}`.toLowerCase();
+
+  if (combined.includes('auth/unauthorized-domain')) {
+    const host = typeof window !== 'undefined' ? window.location.hostname : 'domain ini';
+    return `Domain "${host}" belum diizinkan untuk login Google. Tambahkan "${host}" di Firebase Console → Authentication → Settings → Authorized domains.`;
+  }
+  if (combined.includes('auth/popup-blocked')) {
+    return 'Pop-up login Google diblokir oleh browser. Izinkan pop-up untuk situs ini lalu coba lagi.';
+  }
+  if (combined.includes('auth/popup-closed-by-user')) {
+    return 'Jendela login Google ditutup sebelum selesai. Silakan klik tombol login lagi.';
+  }
+  if (combined.includes('auth/operation-not-allowed')) {
+    return 'Login Google belum diaktifkan di Firebase Console → Authentication → Sign-in method.';
+  }
+
   try {
-    const parsed = JSON.parse(err.message) as Partial<FirestoreErrorInfo>;
+    const parsed = JSON.parse(rawMsg) as Partial<FirestoreErrorInfo>;
     if (typeof parsed.error === 'string' && parsed.error.trim()) {
       if (parsed.error.toLowerCase().includes('permission')) {
         const who = parsed.authInfo?.email || 'belum login';
@@ -96,7 +114,7 @@ export function extractFriendlyError(err: unknown, fallback: string): string {
   } catch {
     // Plain error message
   }
-  return err.message || fallback;
+  return rawMsg || fallback;
 }
 
 export async function testConnection(): Promise<void> {
