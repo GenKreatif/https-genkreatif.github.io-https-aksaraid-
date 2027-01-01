@@ -10,6 +10,7 @@ import type {
   AdminReviewEntry,
   AuthStatusPayload,
   CartItem,
+  EventItem,
   FaqItem,
   LegalDocs,
   OrderStatus,
@@ -58,6 +59,7 @@ function defaultStoreData(): StorefrontPayload {
     portfolio: DEFAULT_PORTFOLIO.map((i) => ({ ...i })),
     faqs: DEFAULT_FAQS.map((f) => ({ ...f })),
     legal: { ...DEFAULT_LEGAL },
+    events: [],
   };
 }
 
@@ -73,6 +75,7 @@ function mergeWithDefaults(parsed: Partial<StorefrontPayload>): StorefrontPayloa
     portfolio: Array.isArray(parsed.portfolio) ? parsed.portfolio : base.portfolio,
     faqs: Array.isArray(parsed.faqs) ? parsed.faqs : base.faqs,
     legal: { ...base.legal, ...(parsed.legal ?? {}) },
+    events: Array.isArray(parsed.events) ? parsed.events : [],
   };
 }
 
@@ -183,6 +186,7 @@ function toPublicStorefront(store: StorefrontPayload): StorefrontPayload {
       ...p,
       reviews: (p.reviews ?? []).filter((r) => r.approved !== false),
     })),
+    events: (store.events ?? []).filter((e) => e.active !== false),
   };
 }
 
@@ -706,5 +710,61 @@ export const staticApi = {
     };
     await persistStore(next);
     return toPublicStorefront(next);
+  },
+
+  async fetchAdminEvents(token: string): Promise<{ events: EventItem[] }> {
+    await ensureHydrated();
+    assertAuth(token);
+    return { events: getEffectiveStore().events ?? [] };
+  },
+
+  async createEventItem(
+    token: string,
+    item: Omit<EventItem, 'id' | 'createdAt'>
+  ): Promise<{ events: EventItem[]; store: StorefrontPayload }> {
+    await ensureHydrated();
+    assertAuth(token);
+    const store = getEffectiveStore();
+    const created: EventItem = {
+      ...item,
+      id: makeSlugId('evt'),
+      createdAt: new Date().toLocaleString('id-ID', {
+        dateStyle: 'medium',
+        timeStyle: 'short',
+      }),
+    };
+    const nextEvents = [created, ...(store.events ?? [])];
+    const next: StorefrontPayload = { ...store, events: nextEvents };
+    await persistStore(next);
+    return { events: nextEvents, store: toPublicStorefront(next) };
+  },
+
+  async updateEventItem(
+    token: string,
+    id: string,
+    patch: Partial<Omit<EventItem, 'id' | 'createdAt'>>
+  ): Promise<{ events: EventItem[]; store: StorefrontPayload }> {
+    await ensureHydrated();
+    assertAuth(token);
+    const store = getEffectiveStore();
+    const nextEvents = (store.events ?? []).map((e) =>
+      e.id === id ? { ...e, ...patch } : e
+    );
+    const next: StorefrontPayload = { ...store, events: nextEvents };
+    await persistStore(next);
+    return { events: nextEvents, store: toPublicStorefront(next) };
+  },
+
+  async deleteEventItem(
+    token: string,
+    id: string
+  ): Promise<{ events: EventItem[]; store: StorefrontPayload }> {
+    await ensureHydrated();
+    assertAuth(token);
+    const store = getEffectiveStore();
+    const nextEvents = (store.events ?? []).filter((e) => e.id !== id);
+    const next: StorefrontPayload = { ...store, events: nextEvents };
+    await persistStore(next);
+    return { events: nextEvents, store: toPublicStorefront(next) };
   },
 };

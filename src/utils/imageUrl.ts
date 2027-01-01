@@ -1,3 +1,5 @@
+import { apiUrl } from './apiBase';
+
 /**
  * Converts common cloud-sharing URLs (Google Drive, Dropbox, GitHub blob, Imgur)
  * into direct hotlinkable image URLs without downloading or embedding the image
@@ -110,6 +112,9 @@ export function diagnoseImageUrl(raw: string): ImageUrlDiagnosis | null {
 export function resolveImageUrl(raw: string | undefined): string {
   if (!raw) return '';
   const normalized = normalizeExternalImageUrl(raw);
+  if (normalized.startsWith('/api/')) {
+    return apiUrl(normalized);
+  }
   if (normalized.startsWith('/assets/')) {
     return `${import.meta.env.BASE_URL}${normalized.slice(1)}`;
   }

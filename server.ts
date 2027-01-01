@@ -16,6 +16,7 @@ import {
 import type {
   AdminReviewEntry,
   ArtworkVariant,
+  EventItem,
   FaqItem,
   LegalDocs,
   OrderStatus,
@@ -34,8 +35,42 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
 const DATA_DIR = path.resolve(__dirname, 'data');
+const UPLOADS_DIR = path.resolve(DATA_DIR, 'uploads');
 const PUBLIC_STORE_FILE = path.resolve(DATA_DIR, 'store.json');
 const PRIVATE_DATA_FILE = path.resolve(DATA_DIR, 'private.json');
+
+const EVENT_IMAGE_EXT_BY_MIME: Record<string, string> = {
+  'image/jpeg': 'jpg',
+  'image/jpg': 'jpg',
+  'image/png': 'png',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+};
+
+const EVENT_VIDEO_EXT_BY_MIME: Record<string, string> = {
+  'video/mp4': 'mp4',
+  'video/webm': 'webm',
+  'video/quicktime': 'mov',
+  'video/x-m4v': 'm4v',
+  'video/ogg': 'ogg',
+};
+
+const EVENT_MIME_BY_EXT: Record<string, string> = {
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  png: 'image/png',
+  webp: 'image/webp',
+  gif: 'image/gif',
+  mp4: 'video/mp4',
+  webm: 'video/webm',
+  mov: 'video/quicktime',
+  m4v: 'video/x-m4v',
+  ogg: 'video/ogg',
+  ogv: 'video/ogg',
+};
+
+const EVENT_VIDEO_EXTS = new Set(['mp4', 'webm', 'mov', 'm4v', 'ogg', 'ogv']);
+const EVENT_FILENAME_RE = /^[a-zA-Z0-9_-]+\.(jpg|jpeg|png|webp|gif|mp4|webm|mov|m4v|ogg|ogv)$/;
 
 const ALLOWED_ARTWORKS: ArtworkVariant[] = [
   'editing',
@@ -66,6 +101,7 @@ interface PublicStoreData {
   portfolio: PortfolioItem[];
   faqs: FaqItem[];
   legal: LegalDocs;
+  events: EventItem[];
 }
 
 interface AdminCredential {
@@ -112,6 +148,63 @@ function ensureDataDir(): void {
   }
 }
 
+function ensureUploadsDir(): void {
+  ensureDataDir();
+  if (!fs.existsSync(UPLOADS_DIR)) {
+    fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+  }
+}
+
+function resolveEventUploadExtension(
+  contentTypeHeader: string | undefined,
+  encodedFileNameHeader: string | undefined
+): { ext: string; mediaType: 'image' | 'video' } | null {
+  const mime = (contentTypeHeader ?? '').split(';')[0].trim().toLowerCase();
+  if (EVENT_IMAGE_EXT_BY_MIME[mime]) {
+    return { ext: EVENT_IMAGE_EXT_BY_MIME[mime], mediaType: 'image' };
+  }
+  if (EVENT_VIDEO_EXT_BY_MIME[mime]) {
+    return { ext: EVENT_VIDEO_EXT_BY_MIME[mime], mediaType: 'video' };
+  }
+  if (encodedFileNameHeader) {
+    let decoded = encodedFileNameHeader;
+    try {
+      decoded = decodeURIComponent(encodedFileNameHeader);
+    } catch {
+      decoded = encodedFileNameHeader;
+    }
+    const ext = path.extname(decoded).replace(/^\./, '').toLowerCase();
+    if (ext && EVENT_MIME_BY_EXT[ext]) {
+      return {
+        ext,
+        mediaType: EVENT_VIDEO_EXTS.has(ext) ? 'video' : 'image',
+      };
+    }
+  }
+  return null;
+}
+
+function resolveSafeUploadPath(filename: string): string | null {
+  if (!EVENT_FILENAME_RE.test(filename)) return null;
+  const resolved = path.resolve(UPLOADS_DIR, filename);
+  if (!resolved.startsWith(UPLOADS_DIR + path.sep)) return null;
+  return resolved;
+}
+
+function deleteLocalEventMediaIfOwned(mediaUrl: string | undefined): void {
+  if (!mediaUrl || !mediaUrl.startsWith('/api/media/events/')) return;
+  const filename = mediaUrl.slice('/api/media/events/'.length);
+  const resolved = resolveSafeUploadPath(filename);
+  if (!resolved) return;
+  try {
+    if (fs.existsSync(resolved)) {
+      fs.unlinkSync(resolved);
+    }
+  } catch {
+    // Best-effort cleanup
+  }
+}
+
 function atomicWriteJson(filePath: string, data: unknown): void {
   ensureDataDir();
   const tempPath = `${filePath}.${crypto.randomBytes(6).toString('hex')}.tmp`;
@@ -141,6 +234,7 @@ function readPublicStore(): PublicStoreData {
           ? parsed.faqs
           : [...DEFAULT_FAQS],
         legal: { ...DEFAULT_LEGAL, ...(parsed.legal ?? {}) },
+        events: Array.isArray(parsed.events) ? parsed.events : [],
       };
     }
   } catch {
@@ -157,6 +251,7 @@ function readPublicStore(): PublicStoreData {
     portfolio: DEFAULT_PORTFOLIO.map((p) => ({ ...p })),
     faqs: DEFAULT_FAQS.map((f) => ({ ...f })),
     legal: { ...DEFAULT_LEGAL },
+    events: [],
   };
   atomicWriteJson(PUBLIC_STORE_FILE, initial);
   return initial;
@@ -173,6 +268,7 @@ function toPublicStorefront(store: PublicStoreData): PublicStoreData {
       ...p,
       reviews: (p.reviews ?? []).filter((r) => r.approved !== false),
     })),
+    events: (store.events ?? []).filter((e) => e.active !== false),
   };
 }
 
@@ -283,6 +379,32 @@ function isValidImageUrl(url: string): boolean {
   if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=\s]+$/i.test(url)) {
     return true;
   }
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+function isValidEventMediaUrl(url: string): boolean {
+  if (!url) return false;
+  if (url.startsWith('/api/media/events/')) {
+    const filename = url.slice('/api/media/events/'.length);
+    return Boolean(resolveSafeUploadPath(filename));
+  }
+  if (url.startsWith('/assets/')) return true;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+function isValidCtaUrl(url: string): boolean {
+  if (!url) return true;
+  if (url.startsWith('#')) return true;
   try {
     const parsed = new URL(url);
     return parsed.protocol === 'https:' || parsed.protocol === 'http:';
@@ -454,6 +576,222 @@ async function startServer(): Promise<void> {
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
+
+  // Exact-origin CORS allowlist (for hosting the frontend on GitHub Pages connected to this Node backend)
+  const allowedOrigins = new Set(
+    (process.env.ALLOWED_ORIGINS ?? '')
+      .split(',')
+      .map((o) => o.trim().replace(/\/+$/, ''))
+      .filter((o) => /^https?:\/\//i.test(o))
+  );
+  if (allowedOrigins.size > 0) {
+    app.use('/api', (req, res, next) => {
+      const origin = typeof req.headers.origin === 'string' ? req.headers.origin.replace(/\/+$/, '') : '';
+      if (origin && allowedOrigins.has(origin)) {
+        res.setHeader('Access-Control-Allow-Origin', origin);
+        res.setHeader('Vary', 'Origin');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+        res.setHeader(
+          'Access-Control-Allow-Headers',
+          'Content-Type, Authorization, X-Device-Id, X-File-Name, Range'
+        );
+        res.setHeader(
+          'Access-Control-Expose-Headers',
+          'Content-Range, Accept-Ranges, Content-Length'
+        );
+        res.setHeader('Access-Control-Max-Age', '86400');
+        if (req.method === 'OPTIONS') {
+          res.status(204).end();
+          return;
+        }
+      }
+      next();
+    });
+  }
+
+  // Streaming binary event media upload (NO MB limit; registered BEFORE express.json)
+  app.post('/api/admin/events/upload', requireAdmin, (req, res) => {
+    const rawFileName =
+      typeof req.headers['x-file-name'] === 'string'
+        ? req.headers['x-file-name']
+        : undefined;
+    const resolvedType = resolveEventUploadExtension(
+      typeof req.headers['content-type'] === 'string'
+        ? req.headers['content-type']
+        : undefined,
+      rawFileName
+    );
+    if (!resolvedType) {
+      res.status(400).json({
+        error:
+          'Format file tidak didukung. Gunakan gambar (JPG, PNG, WebP, GIF) atau video (MP4, WebM, MOV, M4V, OGG).',
+      });
+      return;
+    }
+
+    ensureUploadsDir();
+    const filename = `event-${Date.now().toString(36)}-${crypto.randomBytes(6).toString('hex')}.${resolvedType.ext}`;
+    const targetPath = resolveSafeUploadPath(filename);
+    if (!targetPath) {
+      res.status(400).json({ error: 'Nama file tidak valid.' });
+      return;
+    }
+
+    req.setTimeout(0);
+    res.setTimeout(0);
+
+    let fileSize = 0;
+    let finished = false;
+    const writeStream = fs.createWriteStream(targetPath);
+
+    const cleanupPartial = () => {
+      try {
+        if (fs.existsSync(targetPath)) {
+          fs.unlinkSync(targetPath);
+        }
+      } catch {
+        // Ignore cleanup failure
+      }
+    };
+
+    req.on('data', (chunk: Buffer) => {
+      fileSize += chunk.length;
+    });
+
+    req.on('aborted', () => {
+      if (finished) return;
+      finished = true;
+      writeStream.destroy();
+      cleanupPartial();
+    });
+
+    req.on('error', () => {
+      if (finished) return;
+      finished = true;
+      writeStream.destroy();
+      cleanupPartial();
+      if (!res.headersSent) {
+        res.status(500).json({ error: 'Koneksi unggahan terputus.' });
+      }
+    });
+
+    writeStream.on('error', () => {
+      if (finished) return;
+      finished = true;
+      cleanupPartial();
+      if (!res.headersSent) {
+        res.status(500).json({ error: 'Gagal menyimpan file media ke server.' });
+      }
+    });
+
+    writeStream.on('finish', () => {
+      if (finished) return;
+      finished = true;
+      if (fileSize === 0) {
+        cleanupPartial();
+        res.status(400).json({ error: 'File yang diunggah kosong.' });
+        return;
+      }
+      res.status(201).json({
+        mediaUrl: `/api/media/events/${filename}`,
+        mediaType: resolvedType.mediaType,
+        fileSize,
+      });
+    });
+
+    req.pipe(writeStream);
+  });
+
+  // Public Range-capable media streaming for uploaded event images & videos
+  app.get('/api/media/events/:filename', (req, res) => {
+    const filename = sanitizeText(req.params.filename, 140);
+    const resolved = resolveSafeUploadPath(filename);
+    if (!resolved) {
+      res.status(400).json({ error: 'Nama file media tidak valid.' });
+      return;
+    }
+
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(resolved);
+      if (!stat.isFile()) {
+        res.status(404).json({ error: 'File media tidak ditemukan.' });
+        return;
+      }
+    } catch {
+      res.status(404).json({ error: 'File media tidak ditemukan.' });
+      return;
+    }
+
+    const ext = path.extname(filename).replace(/^\./, '').toLowerCase();
+    const contentType = EVENT_MIME_BY_EXT[ext] || 'application/octet-stream';
+    const totalSize = stat.size;
+
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+
+    const rangeHeader = req.headers.range;
+    if (rangeHeader) {
+      const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
+      if (!match) {
+        res.status(416).setHeader('Content-Range', `bytes */${totalSize}`).end();
+        return;
+      }
+      const startStr = match[1];
+      const endStr = match[2];
+      let start = 0;
+      let end = totalSize - 1;
+
+      if (startStr === '' && endStr !== '') {
+        const suffix = Number(endStr);
+        if (!Number.isFinite(suffix) || suffix <= 0) {
+          res.status(416).setHeader('Content-Range', `bytes */${totalSize}`).end();
+          return;
+        }
+        start = Math.max(0, totalSize - suffix);
+      } else {
+        start = startStr ? Number(startStr) : 0;
+        end = endStr ? Math.min(totalSize - 1, Number(endStr)) : totalSize - 1;
+      }
+
+      if (
+        !Number.isFinite(start) ||
+        !Number.isFinite(end) ||
+        start < 0 ||
+        start >= totalSize ||
+        end < start
+      ) {
+        res.status(416).setHeader('Content-Range', `bytes */${totalSize}`).end();
+        return;
+      }
+
+      const chunkSize = end - start + 1;
+      res.status(206);
+      res.setHeader('Content-Range', `bytes ${start}-${end}/${totalSize}`);
+      res.setHeader('Content-Length', chunkSize);
+
+      const stream = fs.createReadStream(resolved, { start, end });
+      stream.on('error', () => {
+        if (!res.headersSent) res.status(500).end();
+        else res.end();
+      });
+      res.on('close', () => stream.destroy());
+      stream.pipe(res);
+      return;
+    }
+
+    res.setHeader('Content-Length', totalSize);
+    const stream = fs.createReadStream(resolved);
+    stream.on('error', () => {
+      if (!res.headersSent) res.status(500).end();
+      else res.end();
+    });
+    res.on('close', () => stream.destroy());
+    stream.pipe(res);
+  });
+
   app.use(express.json({ limit: '50mb' }));
 
   // Dynamic SEO endpoints (defaulting to the official domain https://aksara.id)
@@ -500,8 +838,9 @@ async function startServer(): Promise<void> {
     res.type('application/xml').send(xml);
   });
 
-  // Public storefront endpoint (only returns approved reviews)
+  // Public storefront endpoint (only returns approved reviews; never cached so admin edits appear immediately)
   app.get('/api/storefront', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     const store = readPublicStore();
     res.json(toPublicStorefront(store));
   });
@@ -1154,6 +1493,132 @@ async function startServer(): Promise<void> {
     });
   });
 
+  // Admin Event management (includes hidden events)
+  app.get('/api/admin/events', requireAdmin, (_req, res) => {
+    const store = readPublicStore();
+    res.json({ events: store.events ?? [] });
+  });
+
+  app.post('/api/admin/events', requireAdmin, (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const title = sanitizeText(body.title, 140);
+    const caption = sanitizeText(body.caption, 600);
+    const mediaType: 'image' | 'video' =
+      body.mediaType === 'video' ? 'video' : 'image';
+    const mediaUrl = typeof body.mediaUrl === 'string' ? body.mediaUrl.trim() : '';
+    const ctaLabel = sanitizeText(body.ctaLabel, 60);
+    const ctaUrl = typeof body.ctaUrl === 'string' ? body.ctaUrl.trim() : '';
+    const active = typeof body.active === 'boolean' ? body.active : true;
+
+    if (!isValidEventMediaUrl(mediaUrl)) {
+      res.status(400).json({
+        error:
+          'URL atau file media event tidak valid. Unggah gambar/video atau gunakan URL http/https.',
+      });
+      return;
+    }
+    if (!isValidCtaUrl(ctaUrl)) {
+      res.status(400).json({
+        error: 'Link tombol CTA harus berupa URL http/https atau anchor (#...).',
+      });
+      return;
+    }
+
+    const item: EventItem = {
+      id: `evt-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`,
+      title,
+      caption,
+      mediaType,
+      mediaUrl,
+      ...(ctaLabel ? { ctaLabel } : {}),
+      ...(ctaUrl ? { ctaUrl } : {}),
+      active,
+      createdAt: new Date().toLocaleString('id-ID', {
+        dateStyle: 'medium',
+        timeStyle: 'short',
+      }),
+    };
+
+    const store = readPublicStore();
+    store.events = [item, ...(store.events ?? [])].slice(0, 30);
+    writePublicStore(store);
+    res.status(201).json({
+      events: store.events,
+      store: toPublicStorefront(store),
+    });
+  });
+
+  app.patch('/api/admin/events/:id', requireAdmin, (req, res) => {
+    const targetId = sanitizeText(req.params.id, 100);
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const store = readPublicStore();
+    const events = Array.isArray(store.events) ? store.events : [];
+    const target = events.find((e) => e.id === targetId);
+    if (!target) {
+      res.status(404).json({ error: 'Event tidak ditemukan.' });
+      return;
+    }
+
+    if (typeof body.active === 'boolean') target.active = body.active;
+    if (typeof body.title === 'string') target.title = sanitizeText(body.title, 140);
+    if (typeof body.caption === 'string') target.caption = sanitizeText(body.caption, 600);
+    if (body.mediaType === 'image' || body.mediaType === 'video') {
+      target.mediaType = body.mediaType;
+    }
+    if (typeof body.ctaLabel === 'string') {
+      const lbl = sanitizeText(body.ctaLabel, 60);
+      if (lbl) target.ctaLabel = lbl;
+      else delete target.ctaLabel;
+    }
+    if (typeof body.ctaUrl === 'string') {
+      const url = body.ctaUrl.trim();
+      if (!isValidCtaUrl(url)) {
+        res.status(400).json({
+          error: 'Link tombol CTA harus berupa URL http/https atau anchor (#...).',
+        });
+        return;
+      }
+      if (url) target.ctaUrl = url;
+      else delete target.ctaUrl;
+    }
+    if (typeof body.mediaUrl === 'string') {
+      const nextUrl = body.mediaUrl.trim();
+      if (!isValidEventMediaUrl(nextUrl)) {
+        res.status(400).json({ error: 'URL atau file media event tidak valid.' });
+        return;
+      }
+      if (nextUrl !== target.mediaUrl) {
+        deleteLocalEventMediaIfOwned(target.mediaUrl);
+        target.mediaUrl = nextUrl;
+      }
+    }
+
+    store.events = events;
+    writePublicStore(store);
+    res.json({
+      events: store.events,
+      store: toPublicStorefront(store),
+    });
+  });
+
+  app.delete('/api/admin/events/:id', requireAdmin, (req, res) => {
+    const targetId = sanitizeText(req.params.id, 100);
+    const store = readPublicStore();
+    const events = Array.isArray(store.events) ? store.events : [];
+    const target = events.find((e) => e.id === targetId);
+    if (!target) {
+      res.status(404).json({ error: 'Event tidak ditemukan.' });
+      return;
+    }
+    deleteLocalEventMediaIfOwned(target.mediaUrl);
+    store.events = events.filter((e) => e.id !== targetId);
+    writePublicStore(store);
+    res.json({
+      events: store.events,
+      store: toPublicStorefront(store),
+    });
+  });
+
   app.post('/api/admin/catalog/reset', requireAdmin, (_req, res) => {
     const store: PublicStoreData = {
       settings: { ...DEFAULT_SETTINGS },
@@ -1166,6 +1631,7 @@ async function startServer(): Promise<void> {
       portfolio: DEFAULT_PORTFOLIO.map((p) => ({ ...p })),
       faqs: DEFAULT_FAQS.map((f) => ({ ...f })),
       legal: { ...DEFAULT_LEGAL },
+      events: [],
     };
     writePublicStore(store);
     res.json(toPublicStorefront(store));
@@ -1348,6 +1814,30 @@ async function startServer(): Promise<void> {
         privacy: sanitizeText(rawLegal.privacy, 6000) || current.legal.privacy,
         refund: sanitizeText(rawLegal.refund, 6000) || current.legal.refund,
       },
+      events: Array.isArray(body.events)
+        ? body.events
+            .slice(0, 30)
+            .filter((e): e is Record<string, unknown> => Boolean(e && typeof e === 'object'))
+            .map((e) => {
+              const mediaUrl = typeof e.mediaUrl === 'string' ? e.mediaUrl.trim() : '';
+              if (!isValidEventMediaUrl(mediaUrl)) return null;
+              const ctaUrl = typeof e.ctaUrl === 'string' ? e.ctaUrl.trim() : '';
+              const validCta = isValidCtaUrl(ctaUrl) ? ctaUrl : '';
+              const ctaLabel = sanitizeText(e.ctaLabel, 60);
+              return {
+                id: sanitizeText(e.id, 80) || `evt-${crypto.randomBytes(3).toString('hex')}`,
+                title: sanitizeText(e.title, 140),
+                caption: sanitizeText(e.caption, 600),
+                mediaType: e.mediaType === 'video' ? 'video' : 'image',
+                mediaUrl,
+                ...(ctaLabel ? { ctaLabel } : {}),
+                ...(validCta ? { ctaUrl: validCta } : {}),
+                active: typeof e.active === 'boolean' ? e.active : true,
+                createdAt: sanitizeText(e.createdAt, 40) || 'Tercatat',
+              } as EventItem;
+            })
+            .filter((e): e is EventItem => e !== null)
+        : current.events ?? [],
     };
     writePublicStore(nextStore);
     res.json(toPublicStorefront(nextStore));

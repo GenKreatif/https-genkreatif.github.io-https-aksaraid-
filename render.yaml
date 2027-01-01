@@ -12,3 +12,5 @@ services:
         sync: false
       - key: ADMIN_PASSCODE
         sync: false
+      - key: ALLOWED_ORIGINS
+        value: https://genkreatif.github.io

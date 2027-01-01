@@ -4,9 +4,13 @@ import {
   Copy,
   Download,
   ExternalLink,
+  Eye,
+  EyeOff,
+  Film,
   ImagePlus,
   Lock,
   LogOut,
+  Megaphone,
   MessageCircle,
   Pencil,
   Plus,
@@ -20,6 +24,7 @@ import {
 import type {
   AdminReviewEntry,
   ArtworkVariant,
+  EventItem,
   FaqItem,
   LegalDocs,
   OrderStatus,
@@ -31,13 +36,16 @@ import type {
 import {
   confirmAllQueuedOrders,
   createCategory,
+  createEventItem,
   createPortfolioItem,
   createProduct,
   deleteCategory,
+  deleteEventItem,
   deletePortfolioItem,
   deleteProduct,
   deleteProductReview,
   exportStoreBackup,
+  fetchAdminEvents,
   fetchAdminOrders,
   fetchAdminReviews,
   fetchAuthStatus,
@@ -48,12 +56,15 @@ import {
   setupAdminPassword,
   subscribeAdminOrders,
   updateContentDocs,
+  updateEventItem,
   updateOrderStatus,
   updateProduct,
   updateProductImage,
   updateReviewApproval,
   updateStoreSettings,
+  uploadEventMedia,
 } from '../utils/api';
+import { isStaticModeEnv } from '../utils/staticStore';
 import { extractFriendlyError } from '../utils/errors';
 import { processUploadedImage } from '../utils/imageUpload';
 import {
@@ -80,6 +91,7 @@ interface AdminPanelModalProps {
 
 type AdminTab =
   | 'products'
+  | 'events'
   | 'categories'
   | 'portfolio'
   | 'content'
@@ -220,6 +232,24 @@ export function AdminPanelModal({
     text: string;
   } | null>(null);
 
+  // Events state
+  const [adminEvents, setAdminEvents] = useState<EventItem[]>(store.events ?? []);
+  const [eventsLoading, setEventsLoading] = useState(false);
+  const [eventTitle, setEventTitle] = useState('');
+  const [eventCaption, setEventCaption] = useState('');
+  const [eventMediaUrl, setEventMediaUrl] = useState('');
+  const [eventMediaType, setEventMediaType] = useState<'image' | 'video'>('image');
+  const [eventCtaLabel, setEventCtaLabel] = useState('');
+  const [eventCtaUrl, setEventCtaUrl] = useState('');
+  const [eventActive, setEventActive] = useState(true);
+  const [eventUploading, setEventUploading] = useState(false);
+  const [eventUploadProgress, setEventUploadProgress] = useState<{
+    loaded: number;
+    total: number;
+    percent: number;
+  } | null>(null);
+  const eventFileInputRef = useRef<HTMLInputElement | null>(null);
+
   // Settings state
   const [settingsDraft, setSettingsDraft] = useState<StoreSettings>(store.settings);
 
@@ -310,6 +340,27 @@ export function AdminPanelModal({
     };
   }, [token, activeTab]);
 
+  useEffect(() => {
+    if (!token || activeTab !== 'events') return;
+    let active = true;
+    setEventsLoading(true);
+    fetchAdminEvents(token)
+      .then((res) => {
+        if (active) setAdminEvents(res.events);
+      })
+      .catch((err: unknown) => {
+        if (active) {
+          showNotice('err', extractFriendlyError(err, 'Gagal memuat daftar event.'));
+        }
+      })
+      .finally(() => {
+        if (active) setEventsLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [token, activeTab]);
+
   const showNotice = (type: 'ok' | 'err', text: string) => {
     setNotice({ type, text });
     window.setTimeout(() => {
@@ -389,6 +440,7 @@ export function AdminPanelModal({
     onTokenChange(null);
     setOrders([]);
     setAdminReviews([]);
+    setAdminEvents([]);
   };
 
   const handleSaveProduct = async (e: React.FormEvent) => {
@@ -542,6 +594,116 @@ export function AdminPanelModal({
       showNotice('ok', 'Item portofolio dihapus.');
     } catch (err: unknown) {
       showNotice('err', extractFriendlyError(err, 'Gagal menghapus portofolio.'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const formatFileSize = (bytes: number): string => {
+    if (!Number.isFinite(bytes) || bytes <= 0) return '0 KB';
+    if (bytes >= 1024 * 1024 * 1024) {
+      return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+    }
+    if (bytes >= 1024 * 1024) {
+      return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    }
+    return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  };
+
+  const handleEventFileSelect = async (file: File | undefined) => {
+    if (!file || !token) return;
+    setEventUploading(true);
+    setEventUploadProgress({ loaded: 0, total: file.size, percent: 0 });
+    try {
+      const uploaded = await uploadEventMedia(token, file, (progress) => {
+        setEventUploadProgress(progress);
+      });
+      setEventMediaUrl(uploaded.mediaUrl);
+      setEventMediaType(uploaded.mediaType);
+      showNotice(
+        'ok',
+        `${uploaded.mediaType === 'video' ? 'Video' : 'Gambar'} event berhasil diunggah (${formatFileSize(uploaded.fileSize)}). Klik Publikasikan Event untuk menayangkan.`
+      );
+    } catch (err: unknown) {
+      showNotice('err', extractFriendlyError(err, 'Gagal mengunggah media event.'));
+    } finally {
+      setEventUploading(false);
+      setEventUploadProgress(null);
+      if (eventFileInputRef.current) eventFileInputRef.current.value = '';
+    }
+  };
+
+  const handleCreateEvent = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!token) return;
+    const cleanMediaUrl = eventMediaUrl.trim();
+    if (!cleanMediaUrl) {
+      showNotice('err', 'Unggah gambar/video event atau masukkan tautan media terlebih dahulu.');
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await createEventItem(token, {
+        title: eventTitle.trim(),
+        caption: eventCaption.trim(),
+        mediaType: eventMediaType,
+        mediaUrl: cleanMediaUrl,
+        ...(eventCtaLabel.trim() ? { ctaLabel: eventCtaLabel.trim() } : {}),
+        ...(eventCtaUrl.trim() ? { ctaUrl: eventCtaUrl.trim() } : {}),
+        active: eventActive,
+      });
+      setAdminEvents(res.events);
+      onStoreChange(res.store);
+      setEventTitle('');
+      setEventCaption('');
+      setEventMediaUrl('');
+      setEventMediaType('image');
+      setEventCtaLabel('');
+      setEventCtaUrl('');
+      setEventActive(true);
+      showNotice(
+        'ok',
+        eventActive
+          ? 'Event berhasil dipublikasikan dan langsung tampil di atas website.'
+          : 'Event disimpan sebagai tersembunyi.'
+      );
+    } catch (err: unknown) {
+      showNotice('err', extractFriendlyError(err, 'Gagal menyimpan event.'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleToggleEventActive = async (ev: EventItem) => {
+    if (!token) return;
+    setBusy(true);
+    try {
+      const res = await updateEventItem(token, ev.id, { active: !ev.active });
+      setAdminEvents(res.events);
+      onStoreChange(res.store);
+      showNotice(
+        'ok',
+        !ev.active
+          ? 'Event diaktifkan dan tampil di atas website.'
+          : 'Event disembunyikan dari halaman utama.'
+      );
+    } catch (err: unknown) {
+      showNotice('err', extractFriendlyError(err, 'Gagal memperbarui status event.'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteEvent = async (ev: EventItem) => {
+    if (!token) return;
+    setBusy(true);
+    try {
+      const res = await deleteEventItem(token, ev.id);
+      setAdminEvents(res.events);
+      onStoreChange(res.store);
+      showNotice('ok', 'Event berhasil dihapus.');
+    } catch (err: unknown) {
+      showNotice('err', extractFriendlyError(err, 'Gagal menghapus event.'));
     } finally {
       setBusy(false);
     }
@@ -883,6 +1045,15 @@ export function AdminPanelModal({
                 {(
                   [
                     { id: 'products', label: `Produk (${store.products.length})` },
+                    {
+                      id: 'events',
+                      label:
+                        adminEvents.length > 0
+                          ? `Event (${adminEvents.length})`
+                          : (store.events?.length ?? 0) > 0
+                            ? `Event (${store.events?.length})`
+                            : 'Event',
+                    },
                     { id: 'categories', label: 'Kategori' },
                     { id: 'portfolio', label: `Portofolio (${store.portfolio.length})` },
                     { id: 'content', label: 'FAQ & Legal' },
@@ -1531,6 +1702,345 @@ export function AdminPanelModal({
                       </li>
                     ))}
                   </ul>
+                </div>
+              )}
+
+              {/* TAB: EVENTS (NO MB LIMIT IMAGE/VIDEO) */}
+              {activeTab === 'events' && (
+                <div className="space-y-6">
+                  <form
+                    onSubmit={(e) => void handleCreateEvent(e)}
+                    className="space-y-4 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-5"
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div>
+                        <h3 className="flex items-center gap-2 font-display text-base font-bold text-[#0B1B33]">
+                          <Megaphone className="h-4 w-4 text-[#B38118]" aria-hidden="true" />
+                          <span>Update Event / Pengumuman Atas</span>
+                        </h3>
+                        <p className="mt-1 text-xs leading-relaxed text-[#4E5E77]">
+                          Unggah poster gambar atau video promosi <strong>tanpa batas MB</strong>.
+                          Event aktif akan otomatis tampil di bagian paling atas halaman utama.
+                        </p>
+                      </div>
+                    </div>
+
+                    {isStaticModeEnv() && (
+                      <div className="rounded-lg border border-[#FDE68A] bg-[#FFFBEB] px-3.5 py-2.5 text-xs text-[#92400E]">
+                        Saat berjalan di mode statis (GitHub Pages), unggah file besar langsung
+                        membutuhkan server Node. Anda tetap bisa menempelkan tautan URL gambar
+                        atau video <strong>https://</strong> di kolom di bawah.
+                      </div>
+                    )}
+
+                    {/* Direct file upload drop area */}
+                    <div className="space-y-3 rounded-xl border border-dashed border-[#CBD5E1] bg-white p-4">
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div className="text-xs text-[#4E5E77]">
+                          <p className="font-semibold text-[#0B1B33]">
+                            Unggah File Gambar / Video Langsung (Tanpa Batas MB)
+                          </p>
+                          <p className="mt-0.5">
+                            Mendukung JPG, PNG, WebP, GIF, MP4, WebM, MOV, M4V, dan OGG.
+                          </p>
+                        </div>
+                        <input
+                          ref={eventFileInputRef}
+                          type="file"
+                          accept="image/png,image/jpeg,image/webp,image/gif,video/mp4,video/webm,video/quicktime,video/x-m4v,video/ogg"
+                          className="hidden"
+                          onChange={(e) => void handleEventFileSelect(e.target.files?.[0])}
+                        />
+                        <button
+                          type="button"
+                          disabled={eventUploading || busy}
+                          onClick={() => eventFileInputRef.current?.click()}
+                          className="inline-flex min-h-9 items-center gap-1.5 rounded-lg bg-[#071A36] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0C2850] disabled:opacity-60 cursor-pointer whitespace-nowrap"
+                        >
+                          <Upload className="h-3.5 w-3.5 text-[#F2C450]" aria-hidden="true" />
+                          <span>
+                            {eventUploading ? 'Mengunggah...' : 'Pilih Gambar / Video'}
+                          </span>
+                        </button>
+                      </div>
+
+                      {eventUploading && eventUploadProgress && (
+                        <div className="space-y-1.5 pt-1">
+                          <div className="flex items-center justify-between text-xs font-medium text-[#0B1B33] tabular-nums">
+                            <span>Mengunggah media ke server...</span>
+                            <span>
+                              {eventUploadProgress.percent}% (
+                              {formatFileSize(eventUploadProgress.loaded)} /{' '}
+                              {formatFileSize(eventUploadProgress.total)})
+                            </span>
+                          </div>
+                          <div className="h-2 w-full overflow-hidden rounded-full bg-[#E2E8F0]">
+                            <div
+                              className="h-full bg-[#071A36] transition-all duration-150"
+                              style={{ width: `${eventUploadProgress.percent}%` }}
+                            />
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Or paste external URL */}
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
+                      <label className="block text-sm sm:col-span-3">
+                        <span className="font-medium text-[#0B1B33]">
+                          Atau Tautan URL Gambar / Video
+                        </span>
+                        <input
+                          type="text"
+                          value={eventMediaUrl}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setEventMediaUrl(val);
+                            if (/\.(mp4|webm|mov|m4v|ogg|ogv)(\?.*)?$/i.test(val.trim())) {
+                              setEventMediaType('video');
+                            }
+                          }}
+                          placeholder="https://... atau terisi otomatis setelah unggah file"
+                          className="mt-1 w-full rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-sm text-[#0B1B33] focus:border-[#0B1B33] focus:outline-none"
+                        />
+                      </label>
+                      <label className="block text-sm">
+                        <span className="font-medium text-[#0B1B33]">Tipe Media</span>
+                        <select
+                          value={eventMediaType}
+                          onChange={(e) =>
+                            setEventMediaType(e.target.value === 'video' ? 'video' : 'image')
+                          }
+                          className="mt-1 w-full rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-sm text-[#0B1B33] focus:border-[#0B1B33] focus:outline-none"
+                        >
+                          <option value="image">Gambar</option>
+                          <option value="video">Video</option>
+                        </select>
+                      </label>
+                    </div>
+
+                    {/* Live Preview */}
+                    {eventMediaUrl.trim() && (
+                      <div className="overflow-hidden rounded-xl border border-[#CBD5E1] bg-[#051428]">
+                        <div className="flex items-center justify-between border-b border-white/10 px-3 py-1.5 text-xs text-[#CBD6E6]">
+                          <span className="inline-flex items-center gap-1.5">
+                            {eventMediaType === 'video' ? (
+                              <Film className="h-3.5 w-3.5 text-[#F2C450]" aria-hidden="true" />
+                            ) : (
+                              <ImagePlus className="h-3.5 w-3.5 text-[#F2C450]" aria-hidden="true" />
+                            )}
+                            <span>
+                              Pratinjau {eventMediaType === 'video' ? 'Video' : 'Gambar'} Event
+                            </span>
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setEventMediaUrl('')}
+                            className="text-xs font-medium text-[#FCA5A5] hover:underline cursor-pointer"
+                          >
+                            Ganti Media
+                          </button>
+                        </div>
+                        {eventMediaType === 'video' ? (
+                          <video
+                            src={resolveImageUrl(eventMediaUrl.trim())}
+                            controls
+                            playsInline
+                            preload="metadata"
+                            className="block max-h-64 w-full bg-black object-contain"
+                          />
+                        ) : (
+                          <img
+                            src={resolveImageUrl(eventMediaUrl.trim())}
+                            alt="Pratinjau media event"
+                            referrerPolicy="no-referrer"
+                            className="block max-h-64 w-full object-contain bg-[#040E1D]"
+                          />
+                        )}
+                      </div>
+                    )}
+
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <label className="block text-sm">
+                        <span className="font-medium text-[#0B1B33]">
+                          Judul Event (Opsional)
+                        </span>
+                        <input
+                          type="text"
+                          value={eventTitle}
+                          onChange={(e) => setEventTitle(e.target.value)}
+                          placeholder="Contoh: Promo Akhir Tahun / Webinar Gratis"
+                          className="mt-1 w-full rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-sm text-[#0B1B33] focus:border-[#0B1B33] focus:outline-none"
+                        />
+                      </label>
+                      <label className="block text-sm">
+                        <span className="font-medium text-[#0B1B33]">
+                          Teks Tombol Aksi (Opsional)
+                        </span>
+                        <input
+                          type="text"
+                          value={eventCtaLabel}
+                          onChange={(e) => setEventCtaLabel(e.target.value)}
+                          placeholder="Contoh: Daftar Sekarang / Lihat Promo"
+                          className="mt-1 w-full rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-sm text-[#0B1B33] focus:border-[#0B1B33] focus:outline-none"
+                        />
+                      </label>
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <label className="block text-sm">
+                        <span className="font-medium text-[#0B1B33]">
+                          Deskripsi Singkat (Opsional)
+                        </span>
+                        <textarea
+                          rows={2}
+                          value={eventCaption}
+                          onChange={(e) => setEventCaption(e.target.value)}
+                          placeholder="Tambahkan keterangan atau jadwal event..."
+                          className="mt-1 w-full resize-none rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-sm text-[#0B1B33] focus:border-[#0B1B33] focus:outline-none"
+                        />
+                      </label>
+                      <label className="block text-sm">
+                        <span className="font-medium text-[#0B1B33]">
+                          Link Tombol Aksi (Opsional)
+                        </span>
+                        <input
+                          type="text"
+                          value={eventCtaUrl}
+                          onChange={(e) => setEventCtaUrl(e.target.value)}
+                          placeholder="https://... atau #katalog"
+                          className="mt-1 w-full rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-sm text-[#0B1B33] focus:border-[#0B1B33] focus:outline-none"
+                        />
+                      </label>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#E2E8F0] pt-3">
+                      <label className="inline-flex items-center gap-2 text-sm text-[#0B1B33] cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={eventActive}
+                          onChange={(e) => setEventActive(e.target.checked)}
+                          className="h-4 w-4 rounded border-[#CBD5E1]"
+                        />
+                        <span>Tampilkan langsung di atas website</span>
+                      </label>
+
+                      <button
+                        type="submit"
+                        disabled={busy || eventUploading || !eventMediaUrl.trim()}
+                        className="inline-flex min-h-10 items-center gap-2 rounded-lg bg-[#071A36] px-5 py-2 text-sm font-semibold text-white hover:bg-[#0C2850] disabled:opacity-60 cursor-pointer"
+                      >
+                        <Check className="h-4 w-4 text-[#F2C450]" aria-hidden="true" />
+                        <span>{busy ? 'Menyimpan...' : 'Publikasikan Event'}</span>
+                      </button>
+                    </div>
+                  </form>
+
+                  {/* Existing Events List */}
+                  <div className="space-y-3">
+                    <h3 className="font-display text-sm font-bold text-[#0B1B33]">
+                      Daftar Event ({adminEvents.length})
+                    </h3>
+                    {eventsLoading ? (
+                      <p className="py-8 text-center text-sm text-[#52607A]">Memuat event...</p>
+                    ) : adminEvents.length === 0 ? (
+                      <div className="rounded-xl border border-[#E2E8F0] bg-white px-6 py-10 text-center">
+                        <p className="font-display text-sm font-semibold text-[#0B1B33]">
+                          Belum ada event yang ditambahkan
+                        </p>
+                        <p className="mt-1 text-xs text-[#52607A]">
+                          Unggah gambar atau video di atas agar muncul paling atas di halaman utama.
+                        </p>
+                      </div>
+                    ) : (
+                      <ul className="space-y-3">
+                        {adminEvents.map((ev) => (
+                          <li
+                            key={ev.id}
+                            className="flex flex-col gap-3 rounded-xl border border-[#E2E8F0] bg-white p-3.5 sm:flex-row sm:items-center"
+                          >
+                            <div className="h-20 w-32 shrink-0 overflow-hidden rounded-lg border border-[#E2E8F0] bg-[#051428]">
+                              {ev.mediaType === 'video' ? (
+                                <video
+                                  src={resolveImageUrl(ev.mediaUrl)}
+                                  preload="metadata"
+                                  muted
+                                  className="h-full w-full object-cover"
+                                />
+                              ) : (
+                                <img
+                                  src={resolveImageUrl(ev.mediaUrl)}
+                                  alt={ev.title || 'Event'}
+                                  referrerPolicy="no-referrer"
+                                  className="h-full w-full object-cover"
+                                />
+                              )}
+                            </div>
+
+                            <div className="min-w-0 flex-1 space-y-1">
+                              <div className="flex flex-wrap items-center gap-2 text-xs">
+                                <span
+                                  className={
+                                    ev.active !== false
+                                      ? 'font-semibold text-[#15803D]'
+                                      : 'font-semibold text-[#64748B]'
+                                  }
+                                >
+                                  {ev.active !== false ? 'Aktif di Atas' : 'Tersembunyi'}
+                                </span>
+                                <span className="text-[#CBD5E1]">·</span>
+                                <span className="text-[#52607A]">
+                                  {ev.mediaType === 'video' ? 'Video' : 'Gambar'}
+                                </span>
+                                {ev.createdAt && (
+                                  <>
+                                    <span className="text-[#CBD5E1]">·</span>
+                                    <span className="text-[#52607A]">{ev.createdAt}</span>
+                                  </>
+                                )}
+                              </div>
+                              <p className="truncate font-display text-sm font-bold text-[#0B1B33]">
+                                {ev.title || '(Tanpa judul)'}
+                              </p>
+                              {ev.caption && (
+                                <p className="line-clamp-2 text-xs text-[#4E5E77]">{ev.caption}</p>
+                              )}
+                            </div>
+
+                            <div className="flex shrink-0 items-center gap-2">
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => void handleToggleEventActive(ev)}
+                                className="inline-flex min-h-8 items-center gap-1 rounded-md border border-[#CBD5E1] px-2.5 py-1 text-xs font-medium text-[#0B1B33] hover:bg-[#F1F5F9] cursor-pointer whitespace-nowrap"
+                              >
+                                {ev.active !== false ? (
+                                  <>
+                                    <EyeOff className="h-3.5 w-3.5" aria-hidden="true" />
+                                    <span>Sembunyikan</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                                    <span>Tampilkan</span>
+                                  </>
+                                )}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => void handleDeleteEvent(ev)}
+                                className="inline-flex min-h-8 items-center gap-1 rounded-md border border-[#FECACA] px-2.5 py-1 text-xs font-medium text-[#991B1B] hover:bg-[#FEF2F2] cursor-pointer whitespace-nowrap"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                <span>Hapus</span>
+                              </button>
+                            </div>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
                 </div>
               )}
 

@@ -59,6 +59,18 @@ export interface FaqItem {
   answer: string;
 }
 
+export interface EventItem {
+  id: string;
+  title: string;
+  caption: string;
+  mediaType: 'image' | 'video';
+  mediaUrl: string;
+  ctaLabel?: string;
+  ctaUrl?: string;
+  active: boolean;
+  createdAt: string;
+}
+
 export interface LegalDocs {
   terms: string;
   privacy: string;
@@ -150,6 +162,7 @@ export interface StorefrontPayload {
   portfolio: PortfolioItem[];
   faqs: FaqItem[];
   legal: LegalDocs;
+  events?: EventItem[];
 }
 
 export interface AuthStatusPayload {

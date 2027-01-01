@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   Clock,
@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { AdminPanelModal } from './components/AdminPanelModal';
 import { CartDrawer } from './components/CartDrawer';
+import { EventShowcase } from './components/EventShowcase';
 import { HeaderBar } from './components/HeaderBar';
 import { HeroSection } from './components/HeroSection';
 import { LegalModal, type LegalTab } from './components/LegalModal';
@@ -74,6 +75,7 @@ export default function App() {
       portfolio: DEFAULT_PORTFOLIO,
       faqs: DEFAULT_FAQS,
       legal: DEFAULT_LEGAL,
+      events: [],
     };
   });
   const [isLoadingStore, setIsLoadingStore] = useState(true);
@@ -111,26 +113,64 @@ export default function App() {
     return store.products.find((p) => p.id === quickOrderState.productId) ?? null;
   }, [quickOrderState, store.products]);
 
+  const lastStoreSigRef = useRef<string>('');
+
   useEffect(() => {
     let active = true;
     setIsLoadingStore(true);
-    fetchStorefront()
-      .then((data) => {
-        if (!active) return;
-        setStore(data);
-        setStoreError(null);
-      })
-      .catch(() => {
-        if (!active) return;
-        setStoreError(
-          'Server katalog sedang tidak terjangkau. Menampilkan data bawaan sementara.'
-        );
-      })
-      .finally(() => {
-        if (active) setIsLoadingStore(false);
-      });
+    const syncStore = (isInitial = false) => {
+      fetchStorefront()
+        .then((data) => {
+          if (!active) return;
+          const sig = JSON.stringify(data);
+          if (isInitial || sig !== lastStoreSigRef.current) {
+            lastStoreSigRef.current = sig;
+            setStore(data);
+            setStoreError(null);
+            if (!isInitial) {
+              const productMap = new Map(data.products.map((p) => [p.id, p]));
+              setCart((prev) =>
+                prev
+                  .filter((entry) => productMap.has(entry.product.id))
+                  .map((entry) => ({
+                    ...entry,
+                    product: productMap.get(entry.product.id)!,
+                  }))
+              );
+            }
+          }
+        })
+        .catch(() => {
+          if (!active || !isInitial) return;
+          setStoreError(
+            'Server katalog sedang tidak terjangkau. Menampilkan data bawaan sementara.'
+          );
+        })
+        .finally(() => {
+          if (active && isInitial) setIsLoadingStore(false);
+        });
+    };
+
+    syncStore(true);
+
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === 'visible') {
+        syncStore(false);
+      }
+    };
+    const intervalId = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        syncStore(false);
+      }
+    }, 10_000);
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+
     return () => {
       active = false;
+      window.clearInterval(intervalId);
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
     };
   }, []);
 
@@ -284,6 +324,7 @@ export default function App() {
   };
 
   const handleStoreUpdate = (nextStore: StorefrontPayload) => {
+    lastStoreSigRef.current = JSON.stringify(nextStore);
     setStore(nextStore);
     const productMap = new Map(nextStore.products.map((p) => [p.id, p]));
     setCart((prev) =>
@@ -322,6 +363,9 @@ export default function App() {
       />
 
       <main>
+        {/* Active event / announcement banner or video at the very top */}
+        <EventShowcase events={store.events ?? []} />
+
         {/* Full unobstructed banner showcase & primary WA CTA */}
         <HeroSection
           settings={store.settings}

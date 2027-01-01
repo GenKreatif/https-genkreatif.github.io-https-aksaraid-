@@ -1,6 +1,7 @@
 import type {
   AdminReviewEntry,
   AuthStatusPayload,
+  EventItem,
   FaqItem,
   LegalDocs,
   OrderStatus,
@@ -12,6 +13,7 @@ import type {
   StorefrontPayload,
   StoreSettings,
 } from '../types';
+import { apiUrl } from './apiBase';
 import { getOrCreateDeviceId } from './device';
 import { isStaticModeEnv, staticApi } from './staticStore';
 
@@ -70,7 +72,7 @@ async function apiRequest<T>(
   if (token) {
     headers.set('Authorization', `Bearer ${token}`);
   }
-  const res = await fetch(url, { ...options, headers });
+  const res = await fetch(apiUrl(url), { ...options, headers });
   const contentType = res.headers.get('content-type') || '';
   if (!res.ok) {
     if (contentType.includes('application/json')) {
@@ -430,7 +432,7 @@ export async function exportStoreBackup(token: string): Promise<Blob> {
   if (isStaticModeEnv()) {
     return staticApi.exportStoreBackup(token);
   }
-  const res = await fetch('/api/admin/export', {
+  const res = await fetch(apiUrl('/api/admin/export'), {
     headers: { Authorization: `Bearer ${token}` },
   });
   if (!res.ok) {
@@ -546,4 +548,137 @@ export async function updateProductImage(
       );
   writeStorefrontCache(next);
   return next;
+}
+
+export interface EventUploadProgress {
+  loaded: number;
+  total: number;
+  percent: number;
+}
+
+export interface EventUploadResult {
+  mediaUrl: string;
+  mediaType: 'image' | 'video';
+  fileSize: number;
+}
+
+export function uploadEventMedia(
+  token: string,
+  file: File,
+  onProgress?: (progress: EventUploadProgress) => void
+): Promise<EventUploadResult> {
+  if (isStaticModeEnv()) {
+    return Promise.reject(
+      new Error(
+        'Unggah file gambar/video langsung hanya tersedia saat dijalankan di server Node (bukan GitHub Pages statis). Gunakan tautan URL https:// sebagai alternatif.'
+      )
+    );
+  }
+
+  return new Promise<EventUploadResult>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', apiUrl('/api/admin/events/upload'), true);
+    xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+    xhr.setRequestHeader('Content-Type', file.type || 'application/octet-stream');
+    xhr.setRequestHeader('X-File-Name', encodeURIComponent(file.name));
+
+    xhr.upload.onprogress = (evt) => {
+      if (!onProgress) return;
+      const total = evt.lengthComputable ? evt.total : file.size;
+      const loaded = evt.loaded;
+      const percent = total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : 0;
+      onProgress({ loaded, total, percent });
+    };
+
+    xhr.onload = () => {
+      let body: Record<string, unknown> | null = null;
+      try {
+        body = JSON.parse(xhr.responseText) as Record<string, unknown>;
+      } catch {
+        body = null;
+      }
+      if (xhr.status >= 200 && xhr.status < 300 && body && typeof body.mediaUrl === 'string') {
+        resolve({
+          mediaUrl: body.mediaUrl,
+          mediaType: body.mediaType === 'video' ? 'video' : 'image',
+          fileSize: Number(body.fileSize) || file.size,
+        });
+        return;
+      }
+      const errMsg =
+        body && typeof body.error === 'string'
+          ? body.error
+          : `Gagal mengunggah file media (${xhr.status}).`;
+      reject(new Error(errMsg));
+    };
+
+    xhr.onerror = () => {
+      reject(new Error('Koneksi terputus saat mengunggah file media.'));
+    };
+
+    xhr.onabort = () => {
+      reject(new Error('Unggahan dibatalkan.'));
+    };
+
+    xhr.send(file);
+  });
+}
+
+export async function fetchAdminEvents(
+  token: string
+): Promise<{ events: EventItem[] }> {
+  if (isStaticModeEnv()) {
+    return staticApi.fetchAdminEvents(token);
+  }
+  return apiRequest<{ events: EventItem[] }>(
+    '/api/admin/events',
+    { cache: 'no-store' },
+    token
+  );
+}
+
+export async function createEventItem(
+  token: string,
+  item: Omit<EventItem, 'id' | 'createdAt'>
+): Promise<{ events: EventItem[]; store: StorefrontPayload }> {
+  const res = isStaticModeEnv()
+    ? await staticApi.createEventItem(token, item)
+    : await apiRequest<{ events: EventItem[]; store: StorefrontPayload }>(
+        '/api/admin/events',
+        { method: 'POST', body: JSON.stringify(item) },
+        token
+      );
+  writeStorefrontCache(res.store);
+  return res;
+}
+
+export async function updateEventItem(
+  token: string,
+  id: string,
+  patch: Partial<Omit<EventItem, 'id' | 'createdAt'>>
+): Promise<{ events: EventItem[]; store: StorefrontPayload }> {
+  const res = isStaticModeEnv()
+    ? await staticApi.updateEventItem(token, id, patch)
+    : await apiRequest<{ events: EventItem[]; store: StorefrontPayload }>(
+        `/api/admin/events/${encodeURIComponent(id)}`,
+        { method: 'PATCH', body: JSON.stringify(patch) },
+        token
+      );
+  writeStorefrontCache(res.store);
+  return res;
+}
+
+export async function deleteEventItem(
+  token: string,
+  id: string
+): Promise<{ events: EventItem[]; store: StorefrontPayload }> {
+  const res = isStaticModeEnv()
+    ? await staticApi.deleteEventItem(token, id)
+    : await apiRequest<{ events: EventItem[]; store: StorefrontPayload }>(
+        `/api/admin/events/${encodeURIComponent(id)}`,
+        { method: 'DELETE' },
+        token
+      );
+  writeStorefrontCache(res.store);
+  return res;
 }
