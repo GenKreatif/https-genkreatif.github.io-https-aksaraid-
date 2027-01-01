@@ -13,6 +13,11 @@ import {
   DEFAULT_SETTINGS,
   INITIAL_PRODUCTS,
 } from './src/data/catalog.ts';
+import {
+  computeOrderTotals,
+  sanitizeProductDiscountPercent,
+  sanitizeStoreDiscount,
+} from './src/utils/discount.ts';
 import type {
   AdminReviewEntry,
   ArtworkVariant,
@@ -219,7 +224,15 @@ function readPublicStore(): PublicStoreData {
         fs.readFileSync(PUBLIC_STORE_FILE, 'utf8')
       ) as Partial<PublicStoreData>;
       return {
-        settings: { ...DEFAULT_SETTINGS, ...(parsed.settings ?? {}) },
+        settings: {
+          ...DEFAULT_SETTINGS,
+          ...(parsed.settings ?? {}),
+          discount: sanitizeStoreDiscount(
+            parsed.settings?.discount !== undefined
+              ? parsed.settings.discount
+              : DEFAULT_SETTINGS.discount
+          ),
+        },
         categories:
           Array.isArray(parsed.categories) && parsed.categories.length > 0
             ? parsed.categories.filter((c): c is string => typeof c === 'string' && c.trim().length > 0)
@@ -483,6 +496,8 @@ function normalizeProductInput(
     fallbackId ||
     `item-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
 
+  const discountPercent = sanitizeProductDiscountPercent(raw.discountPercent);
+
   return {
     product: {
       id,
@@ -503,6 +518,7 @@ function normalizeProductInput(
       ...(rawImage ? { imageUrl: rawImage } : {}),
       ...(highlight ? { highlight } : {}),
       inStock,
+      ...(discountPercent !== undefined ? { discountPercent } : {}),
       orderCount: Math.max(0, Math.floor(Number(raw.orderCount) || 0)),
       reviews: [],
     },
@@ -879,6 +895,9 @@ async function startServer(): Promise<void> {
       customerDisplay: maskCustomerName(found.customerName),
       paymentMethod: found.paymentMethod,
       deadline: found.deadline || 'Fleksibel',
+      ...(found.subtotal !== undefined ? { subtotal: found.subtotal } : {}),
+      ...(found.discountLabel ? { discountLabel: found.discountLabel } : {}),
+      ...(found.discountAmount !== undefined ? { discountAmount: found.discountAmount } : {}),
       total: found.total,
       items: found.items.map((it) => ({
         name: it.name,
@@ -956,13 +975,13 @@ async function startServer(): Promise<void> {
 
     const store = readPublicStore();
     const productMap = new Map(store.products.map((p) => [p.id, p]));
-    const resolvedItems: SavedOrder['items'] = [];
+    const cartInputs: { product: Product; quantity: number; note: string }[] = [];
 
     for (const rawEntry of rawItems) {
       if (!rawEntry || typeof rawEntry !== 'object') continue;
       const entry = rawEntry as Record<string, unknown>;
       const productId = sanitizeText(entry.productId, 80);
-      const qty = Math.max(1, Math.floor(Number(entry.quantity) || 1));
+      const qty = Math.max(1, Math.min(1000, Math.floor(Number(entry.quantity) || 1)));
       const note = sanitizeText(entry.note, 240);
       const product = productMap.get(productId);
       if (!product) {
@@ -973,22 +992,26 @@ async function startServer(): Promise<void> {
         res.status(400).json({ error: `Paket "${product.name}" sedang habis.` });
         return;
       }
-      resolvedItems.push({
-        productId: product.id,
-        name: product.name,
-        quantity: qty,
-        unitPrice: product.price,
-        subtotal: product.price * qty,
-        ...(note ? { note } : {}),
-      });
+      cartInputs.push({ product, quantity: qty, note });
     }
 
-    if (resolvedItems.length === 0) {
+    if (cartInputs.length === 0) {
       res.status(400).json({ error: 'Tidak ada item valid dalam pesanan.' });
       return;
     }
 
-    const total = resolvedItems.reduce((sum, item) => sum + item.subtotal, 0);
+    const priced = computeOrderTotals(cartInputs, store.settings.discount);
+    const resolvedItems: SavedOrder['items'] = priced.lines.map((line) => ({
+      productId: line.product.id,
+      name: line.product.name,
+      quantity: line.quantity,
+      unitPrice: line.finalUnit,
+      ...(line.finalUnit < line.originalUnit ? { originalUnitPrice: line.originalUnit } : {}),
+      subtotal: line.finalSubtotal,
+      ...(line.note ? { note: line.note } : {}),
+    }));
+
+    const total = priced.total;
     const orderCode = generateOrderCode();
 
     const lines: string[] = [
@@ -999,18 +1022,28 @@ async function startServer(): Promise<void> {
       '*Rincian Pesanan:*',
     ];
 
-    resolvedItems.forEach((item, index) => {
+    priced.lines.forEach((line, index) => {
+      const unitLabel =
+        line.finalUnit < line.originalUnit
+          ? `~${formatRupiahServer(line.originalUnit)}~ ${formatRupiahServer(line.finalUnit)}`
+          : formatRupiahServer(line.finalUnit);
       lines.push(
-        `${index + 1}. *${item.name}*`,
-        `   Qty: ${item.quantity} x ${formatRupiahServer(item.unitPrice)} = ${formatRupiahServer(item.subtotal)}`
+        `${index + 1}. *${line.product.name}*`,
+        `   Qty: ${line.quantity} x ${unitLabel} = ${formatRupiahServer(line.finalSubtotal)}`
       );
-      if (item.note) {
-        lines.push(`   Catatan: ${item.note}`);
+      if (line.note) {
+        lines.push(`   Catatan: ${line.note}`);
       }
     });
 
+    lines.push('────────────────────────');
+    if (priced.discountAmount > 0) {
+      lines.push(
+        `Subtotal Normal: ${formatRupiahServer(priced.subtotal)}`,
+        `Diskon (${priced.discountLabel || 'Promo'}): -${formatRupiahServer(priced.discountAmount)}`
+      );
+    }
     lines.push(
-      '────────────────────────',
       `*Total Estimasi: ${formatRupiahServer(total)}*`,
       '',
       '*Data Pemesan:*',
@@ -1035,6 +1068,13 @@ async function startServer(): Promise<void> {
         timeStyle: 'short',
       }),
       items: resolvedItems,
+      ...(priced.discountAmount > 0
+        ? {
+            subtotal: priced.subtotal,
+            discountLabel: priced.discountLabel || 'Promo',
+            discountAmount: priced.discountAmount,
+          }
+        : {}),
       total,
       customerName,
       customerPhone,
@@ -1235,6 +1275,9 @@ async function startServer(): Promise<void> {
       instagram: sanitizeSocialUrl(body.instagram),
       tiktok: sanitizeSocialUrl(body.tiktok),
       requireReviewApproval: Boolean(body.requireReviewApproval),
+      discount: sanitizeStoreDiscount(
+        body.discount !== undefined ? body.discount : store.settings.discount
+      ),
     };
     writePublicStore(store);
     res.json(toPublicStorefront(store));
@@ -1804,6 +1847,11 @@ async function startServer(): Promise<void> {
           typeof rawSettings.requireReviewApproval === 'boolean'
             ? rawSettings.requireReviewApproval
             : current.settings.requireReviewApproval,
+        discount: sanitizeStoreDiscount(
+          rawSettings.discount !== undefined
+            ? rawSettings.discount
+            : current.settings.discount
+        ),
       },
       categories: mergedCategories.length > 0 ? mergedCategories : [...DEFAULT_CATEGORIES],
       products: validatedProducts,
