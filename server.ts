@@ -50,10 +50,12 @@ const ALLOWED_ARTWORKS: ArtworkVariant[] = [
 ];
 const ALLOWED_PAYMENTS: PaymentMethod[] = ['Transfer Bank', 'QRIS', 'E-Wallet'];
 const ALLOWED_ORDER_STATUSES: OrderStatus[] = [
-  'Baru',
+  'Dalam Antrian',
+  'Di-ACC',
   'Diproses',
   'Selesai',
   'Dibatalkan',
+  'Baru',
 ];
 const TOKEN_TTL_MS = 12 * 60 * 60 * 1000;
 
@@ -72,9 +74,13 @@ interface AdminCredential {
   createdAt: string;
 }
 
+interface StoredOrder extends SavedOrder {
+  deviceHash?: string;
+}
+
 interface PrivateStoreData {
   adminCredential: AdminCredential | null;
-  orders: SavedOrder[];
+  orders: StoredOrder[];
 }
 
 const activeTokens = new Map<string, number>();
@@ -207,6 +213,23 @@ function readPrivateStore(): PrivateStoreData {
 
 function writePrivateStore(data: PrivateStoreData): void {
   atomicWriteJson(PRIVATE_DATA_FILE, data);
+}
+
+function extractDeviceId(req: Request): string | null {
+  const raw = req.headers['x-device-id'];
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!/^[A-Za-z0-9_-]{16,128}$/.test(trimmed)) return null;
+  return trimmed;
+}
+
+function hashDeviceId(deviceId: string): string {
+  return crypto.createHash('sha256').update(`aksara-device:${deviceId}`).digest('hex');
+}
+
+function sanitizePublicOrder(order: StoredOrder): SavedOrder {
+  const { deviceHash: _deviceHash, ...publicFields } = order;
+  return publicFields;
 }
 
 function sanitizePhone(raw: string): string {
@@ -527,6 +550,41 @@ async function startServer(): Promise<void> {
     res.json(publicResult);
   });
 
+  // Device-scoped customer order history (no login required, never exposes other users' orders)
+  app.get('/api/my-orders', (req, res) => {
+    const ip = getClientIp(req);
+    if (!checkRateLimit(`myorders:${ip}`, 60, 5 * 60 * 1000)) {
+      res.status(429).json({
+        error: 'Terlalu banyak permintaan. Silakan tunggu sebentar.',
+      });
+      return;
+    }
+
+    const deviceId = extractDeviceId(req);
+    if (!deviceId) {
+      res.json({ orders: [] });
+      return;
+    }
+
+    const targetHash = hashDeviceId(deviceId);
+    const targetBuf = Buffer.from(targetHash, 'hex');
+    const priv = readPrivateStore();
+    const mine = priv.orders
+      .filter((order) => {
+        if (!order.deviceHash || order.deviceHash.length !== targetHash.length) {
+          return false;
+        }
+        try {
+          return crypto.timingSafeEqual(Buffer.from(order.deviceHash, 'hex'), targetBuf);
+        } catch {
+          return false;
+        }
+      })
+      .map(sanitizePublicOrder);
+
+    res.json({ orders: mine });
+  });
+
   // Public order creation endpoint (recalculates prices server-side + rate limit)
   app.post('/api/orders', (req, res) => {
     const ip = getClientIp(req);
@@ -570,6 +628,10 @@ async function startServer(): Promise<void> {
       const product = productMap.get(productId);
       if (!product) {
         res.status(400).json({ error: 'Salah satu produk di keranjang tidak ditemukan.' });
+        return;
+      }
+      if (!product.inStock) {
+        res.status(400).json({ error: `Paket "${product.name}" sedang habis.` });
         return;
       }
       resolvedItems.push({
@@ -626,7 +688,8 @@ async function startServer(): Promise<void> {
     const message = lines.join('\n');
     const waUrl = `https://wa.me/${sanitizePhone(store.settings.whatsappNumber)}?text=${encodeURIComponent(message)}`;
 
-    const order: SavedOrder = {
+    const deviceId = extractDeviceId(req);
+    const order: StoredOrder = {
       code: orderCode,
       createdAt: new Date().toLocaleString('id-ID', {
         dateStyle: 'medium',
@@ -639,9 +702,10 @@ async function startServer(): Promise<void> {
       deadline,
       notes,
       paymentMethod,
-      status: 'Baru',
+      status: 'Dalam Antrian',
       message,
       waUrl,
+      ...(deviceId ? { deviceHash: hashDeviceId(deviceId) } : {}),
     };
 
     const priv = readPrivateStore();
@@ -658,7 +722,7 @@ async function startServer(): Promise<void> {
     }
     writePublicStore(store);
 
-    res.status(201).json(order);
+    res.status(201).json(sanitizePublicOrder(order));
   });
 
   // Public product order-click counter (persists immediately to store.json)
@@ -1109,7 +1173,22 @@ async function startServer(): Promise<void> {
 
   app.get('/api/admin/orders', requireAdmin, (_req, res) => {
     const priv = readPrivateStore();
-    res.json({ orders: priv.orders });
+    res.json({ orders: priv.orders.map(sanitizePublicOrder) });
+  });
+
+  app.post('/api/admin/orders/confirm-all', requireAdmin, (_req, res) => {
+    const priv = readPrivateStore();
+    let confirmedCount = 0;
+    for (const order of priv.orders) {
+      if (order.status === 'Dalam Antrian' || order.status === 'Baru') {
+        order.status = 'Di-ACC';
+        confirmedCount += 1;
+      }
+    }
+    if (confirmedCount > 0) {
+      writePrivateStore(priv);
+    }
+    res.json({ confirmedCount, orders: priv.orders.map(sanitizePublicOrder) });
   });
 
   app.patch('/api/admin/orders/:code', requireAdmin, (req, res) => {
@@ -1127,7 +1206,7 @@ async function startServer(): Promise<void> {
     }
     order.status = nextStatus;
     writePrivateStore(priv);
-    res.json({ orders: priv.orders });
+    res.json({ orders: priv.orders.map(sanitizePublicOrder) });
   });
 
   app.get('/api/admin/export', requireAdmin, (_req, res) => {
