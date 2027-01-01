@@ -11,7 +11,7 @@ import type {
   PublicOrderLookup,
   StoreSettings,
 } from '../types';
-import { extractFriendlyError } from '../firebase';
+import { extractFriendlyError } from '../utils/errors';
 import { lookupOrderStatus } from '../utils/api';
 import { buildWhatsAppUrl, formatRupiah } from '../utils/whatsapp';
 import { MyOrdersView } from './MyOrdersView';
@@ -20,9 +20,6 @@ interface OrderTrackingModalProps {
   settings: StoreSettings;
   initialCode?: string;
   initialTab?: 'code' | 'mine';
-  currentUser: { uid: string; email: string | null; displayName: string | null } | null;
-  onSignInCustomer: () => Promise<unknown>;
-  onSignOutCustomer?: () => Promise<unknown>;
   onClose: () => void;
 }
 
@@ -59,13 +56,10 @@ export function OrderTrackingModal({
   settings,
   initialCode = '',
   initialTab,
-  currentUser,
-  onSignInCustomer,
-  onSignOutCustomer,
   onClose,
 }: OrderTrackingModalProps) {
   const [activeTab, setActiveTab] = useState<'code' | 'mine'>(
-    initialTab ?? (initialCode ? 'code' : currentUser ? 'mine' : 'code')
+    initialTab ?? (initialCode ? 'code' : 'mine')
   );
   const [code, setCode] = useState(initialCode);
   const [loading, setLoading] = useState(false);
@@ -325,9 +319,6 @@ export function OrderTrackingModal({
           ) : (
             <MyOrdersView
               settings={settings}
-              currentUser={currentUser}
-              onSignInCustomer={onSignInCustomer}
-              onSignOutCustomer={onSignOutCustomer}
               onTrackOrder={(orderCode) => {
                 setCode(orderCode);
                 setActiveTab('code');

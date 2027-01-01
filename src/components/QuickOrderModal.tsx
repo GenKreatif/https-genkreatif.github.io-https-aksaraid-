@@ -13,7 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import type { Product, SavedOrder, StorefrontPayload, StoreSettings } from '../types';
-import { extractFriendlyError } from '../firebase';
+import { extractFriendlyError } from '../utils/errors';
 import { submitProductReview, submitServerOrder } from '../utils/api';
 import { processUploadedImage } from '../utils/imageUpload';
 import { resolveImageUrl } from '../utils/imageUrl';
@@ -36,8 +36,6 @@ interface QuickOrderModalProps {
   product: Product;
   settings: StoreSettings;
   initialTab?: 'order' | 'reviews';
-  currentUser: { uid: string; email: string | null; displayName: string | null } | null;
-  onSignInCustomer: () => Promise<unknown>;
   onClose: () => void;
   onAddToCart: (product: Product, quantity: number, note: string) => void;
   onOrderClick?: (productId: string) => void;
@@ -51,8 +49,6 @@ export function QuickOrderModal({
   product,
   settings,
   initialTab = 'order',
-  currentUser,
-  onSignInCustomer,
   onClose,
   onAddToCart,
   onOrderClick,
@@ -63,14 +59,13 @@ export function QuickOrderModal({
 }: QuickOrderModalProps) {
   const [activeTab, setActiveTab] = useState<'order' | 'reviews'>(initialTab);
   const [quantity, setQuantity] = useState(1);
-  const [customerName, setCustomerName] = useState(currentUser?.displayName || '');
+  const [customerName, setCustomerName] = useState('');
   const [deadline, setDeadline] = useState('');
   const [note, setNote] = useState('');
   const [copied, setCopied] = useState(false);
   const [codeCopied, setCodeCopied] = useState(false);
   const [linkCopied, setLinkCopied] = useState(false);
   const [orderSubmitting, setOrderSubmitting] = useState(false);
-  const [signingIn, setSigningIn] = useState(false);
   const [orderError, setOrderError] = useState('');
   const [placedOrder, setPlacedOrder] = useState<SavedOrder | null>(null);
 
@@ -108,35 +103,7 @@ export function QuickOrderModal({
 
   const handleInstantOrder = async () => {
     setOrderError('');
-    let activeUser = currentUser;
-    if (!activeUser) {
-      setSigningIn(true);
-      try {
-        const user = (await onSignInCustomer()) as
-          | { uid?: string; email?: string | null; displayName?: string | null }
-          | undefined;
-        if (user?.displayName && !customerName.trim()) {
-          setCustomerName(user.displayName);
-        }
-        activeUser = {
-          uid: user?.uid || 'google-user',
-          email: user?.email ?? null,
-          displayName: user?.displayName ?? null,
-        };
-      } catch (err: unknown) {
-        setOrderError(
-          extractFriendlyError(
-            err,
-            'Gagal login dengan Google. Anda tetap bisa klik "Kirim ke WA tanpa login" di bawah.'
-          )
-        );
-        return;
-      } finally {
-        setSigningIn(false);
-      }
-    }
-
-    const finalName = customerName.trim() || activeUser?.displayName || 'Pelanggan';
+    const finalName = customerName.trim() || 'Pelanggan';
     setOrderSubmitting(true);
     try {
       const saved = await submitServerOrder({
@@ -550,30 +517,19 @@ export function QuickOrderModal({
                   </div>
                 ) : (
                   <div className="space-y-2.5 pt-1">
-                    {!currentUser && (
-                      <p className="rounded-lg border border-[#FDE68A] bg-[#FFFBEB] px-3 py-2 text-xs text-[#92400E]">
-                        Saat klik <strong>Pesan &amp; Kirim ke WA</strong>, Anda akan diminta login
-                        Google sebentar agar pesanan otomatis terdaftar di <strong>Pesanan Saya</strong>{' '}
-                        dan bisa di-ACC server.
-                      </p>
-                    )}
                     {orderError && (
                       <p className="text-xs font-medium text-[#B91C1C]">{orderError}</p>
                     )}
                     <div className="flex flex-col gap-2.5 sm:flex-row">
                       <button
                         type="button"
-                        disabled={!product.inStock || orderSubmitting || signingIn}
+                        disabled={!product.inStock || orderSubmitting}
                         onClick={() => void handleInstantOrder()}
                         className="inline-flex min-h-11 flex-1 items-center justify-center gap-2 rounded-lg bg-[#16A34A] px-5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#15803D] disabled:opacity-60 whitespace-nowrap cursor-pointer"
                       >
                         <MessageCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
                         <span>
-                          {signingIn
-                            ? 'Membuka Google...'
-                            : orderSubmitting
-                              ? 'Mencatat & Membuka WA...'
-                              : 'Pesan & Kirim ke WA'}
+                          {orderSubmitting ? 'Mencatat & Membuka WA...' : 'Pesan & Kirim ke WA'}
                         </span>
                       </button>
                       <button
@@ -589,17 +545,6 @@ export function QuickOrderModal({
                         <span>{product.inStock ? 'Tambah ke Keranjang' : 'Stok Habis'}</span>
                       </button>
                     </div>
-                    {!currentUser && product.inStock && (
-                      <a
-                        href={waUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        onClick={() => onOrderClick?.(product.id)}
-                        className="block text-center text-xs font-medium text-[#52607A] underline underline-offset-4 hover:text-[#0B1B33]"
-                      >
-                        Atau kirim langsung ke WA tanpa login (tidak tercatat di Pesanan Saya)
-                      </a>
-                    )}
                   </div>
                 )}
               </div>

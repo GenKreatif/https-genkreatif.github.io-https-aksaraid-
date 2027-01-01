@@ -346,7 +346,7 @@ export const staticApi = {
       deadline: payload.deadline.trim() || undefined,
       notes: payload.notes.trim() || undefined,
       paymentMethod: payload.paymentMethod,
-      status: 'Baru',
+      status: 'Dalam Antrian',
       message,
       waUrl: buildWhatsAppUrl(store.settings.whatsappNumber, message),
     };
@@ -548,10 +548,34 @@ export const staticApi = {
     return toPublicStorefront(next);
   },
 
+  async fetchMyOrders(): Promise<SavedOrder[]> {
+    await ensureHydrated();
+    return cachedOrders ?? [];
+  },
+
   async fetchAdminOrders(token: string): Promise<{ orders: SavedOrder[] }> {
     await ensureHydrated();
     assertAuth(token);
     return { orders: cachedOrders ?? [] };
+  },
+
+  async confirmAllQueuedOrders(
+    token: string
+  ): Promise<{ confirmedCount: number; orders: SavedOrder[] }> {
+    await ensureHydrated();
+    assertAuth(token);
+    let confirmedCount = 0;
+    const next = (cachedOrders ?? []).map((o) => {
+      if (o.status === 'Dalam Antrian' || o.status === 'Baru') {
+        confirmedCount += 1;
+        return { ...o, status: 'Di-ACC' as OrderStatus };
+      }
+      return o;
+    });
+    if (confirmedCount > 0) {
+      await persistOrders(next);
+    }
+    return { confirmedCount, orders: next };
   },
 
   async updateOrderStatus(

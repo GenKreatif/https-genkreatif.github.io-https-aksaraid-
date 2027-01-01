@@ -40,10 +40,6 @@ import {
   fetchStorefront,
   getCachedStorefront,
   recordProductOrderClick,
-  signInCustomerWithGoogle,
-  signOutAdminGoogle,
-  subscribeAdminAuth,
-  subscribeCustomerAuth,
 } from './utils/api';
 import {
   BANNER_IMAGE_PATH,
@@ -83,14 +79,8 @@ export default function App() {
   const [isLoadingStore, setIsLoadingStore] = useState(true);
   const [storeError, setStoreError] = useState<string | null>(null);
 
-  // Admin & Customer auth state synced directly with Firebase Auth
+  // Admin session token kept strictly in JS memory (never stored in localStorage)
   const [adminToken, setAdminToken] = useState<string | null>(null);
-  const [adminEmail, setAdminEmail] = useState<string | null>(null);
-  const [currentUser, setCurrentUser] = useState<{
-    uid: string;
-    email: string | null;
-    displayName: string | null;
-  } | null>(null);
 
   const [cart, setCart] = useState<CartItem[]>(() =>
     readJson<CartItem[]>(STORAGE_KEYS.cart, [])
@@ -145,37 +135,6 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    const unsubscribeAdmin = subscribeAdminAuth(({ user, isAdmin }) => {
-      if (user && isAdmin) {
-        setAdminToken(user.uid);
-        setAdminEmail(user.email ?? null);
-      } else {
-        setAdminToken(null);
-        setAdminEmail(null);
-      }
-    });
-    const unsubscribeCustomer = subscribeCustomerAuth((user) => {
-      if (user) {
-        setCurrentUser({
-          uid: user.uid,
-          email: user.email ?? null,
-          displayName: user.displayName ?? null,
-        });
-      } else {
-        setCurrentUser(null);
-      }
-    });
-    return () => {
-      unsubscribeAdmin();
-      unsubscribeCustomer();
-    };
-  }, []);
-
-  useEffect(() => {
-    if (!currentUser?.uid) {
-      setMyOrdersCount(0);
-      return;
-    }
     let active = true;
     fetchMyOrders()
       .then((list) => {
@@ -187,25 +146,7 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [currentUser?.uid]);
-
-  const handleCustomerSignIn = async () => {
-    const user = await signInCustomerWithGoogle();
-    setCurrentUser({
-      uid: user.uid,
-      email: user.email ?? null,
-      displayName: user.displayName ?? null,
-    });
-    setToastMessage(`Berhasil masuk sebagai ${user.email || user.displayName || 'Google'}.`);
-    return user;
-  };
-
-  const handleCustomerSignOut = async () => {
-    await signOutAdminGoogle();
-    setCurrentUser(null);
-    setMyOrdersCount(0);
-    setToastMessage('Anda telah keluar dari akun Google.');
-  };
+  }, []);
 
   // Support shareable direct product URLs: /?produk=<id>
   useEffect(() => {
@@ -517,9 +458,9 @@ export default function App() {
                   Cara Pemesanan & Pelacakan Resmi
                 </h2>
                 <p className="mt-2 text-sm leading-relaxed text-[#4E5E77]">
-                  Login Google saat checkout agar setiap pesanan otomatis masuk ke menu{' '}
-                  <strong>Pesanan Saya</strong> lengkap dengan kode rahasia yang tersimpan di
-                  server.
+                  Tanpa perlu login, setiap pesanan otomatis masuk ke menu{' '}
+                  <strong>Pesanan Saya</strong> di perangkat ini lengkap dengan kode rahasia yang
+                  tersimpan di server.
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2.5 shrink-0">
@@ -825,8 +766,6 @@ export default function App() {
           product={activeQuickOrderProduct}
           settings={store.settings}
           initialTab={quickOrderState.tab}
-          currentUser={currentUser}
-          onSignInCustomer={handleCustomerSignIn}
           onClose={closeProductModal}
           onAddToCart={handleAddToCart}
           onOrderClick={handleRecordOrderClick}
@@ -864,8 +803,6 @@ export default function App() {
         items={cart}
         settings={store.settings}
         lastOrder={lastOrder}
-        currentUser={currentUser}
-        onSignInCustomer={handleCustomerSignIn}
         onClose={() => setIsCartOpen(false)}
         onUpdateQty={handleUpdateQty}
         onRemoveItem={handleRemoveItem}
@@ -893,13 +830,10 @@ export default function App() {
         onOpenMyOrders={() => setIsMyOrdersOpen(true)}
       />
 
-      {/* Dedicated Real-Time Pesanan Saya Drawer */}
+      {/* Dedicated Pesanan Saya Drawer */}
       <MyOrdersDrawer
         isOpen={isMyOrdersOpen}
         settings={store.settings}
-        currentUser={currentUser}
-        onSignInCustomer={handleCustomerSignIn}
-        onSignOutCustomer={handleCustomerSignOut}
         onClose={() => setIsMyOrdersOpen(false)}
         onTrackOrder={(orderCode) => setTrackState({ open: true, code: orderCode })}
         onOrdersCountChange={setMyOrdersCount}
@@ -910,9 +844,6 @@ export default function App() {
         <OrderTrackingModal
           settings={store.settings}
           initialCode={trackState.code}
-          currentUser={currentUser}
-          onSignInCustomer={handleCustomerSignIn}
-          onSignOutCustomer={handleCustomerSignOut}
           onClose={() => setTrackState({ open: false, code: '' })}
         />
       )}
@@ -928,12 +859,11 @@ export default function App() {
         />
       )}
 
-      {/* Firebase-Backed Admin Panel Modal */}
+      {/* Server-Backed Admin Panel Modal */}
       {isAdminOpen && (
         <AdminPanelModal
           store={store}
           token={adminToken}
-          adminEmail={adminEmail}
           onTokenChange={setAdminToken}
           onStoreChange={handleStoreUpdate}
           onClose={() => setIsAdminOpen(false)}

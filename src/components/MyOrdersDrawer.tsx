@@ -5,9 +5,6 @@ import { MyOrdersView } from './MyOrdersView';
 interface MyOrdersDrawerProps {
   isOpen: boolean;
   settings: StoreSettings;
-  currentUser: { uid: string; email: string | null; displayName: string | null } | null;
-  onSignInCustomer: () => Promise<unknown>;
-  onSignOutCustomer: () => Promise<unknown>;
   onClose: () => void;
   onTrackOrder: (orderCode: string) => void;
   onOrdersCountChange?: (count: number) => void;
@@ -16,9 +13,6 @@ interface MyOrdersDrawerProps {
 export function MyOrdersDrawer({
   isOpen,
   settings,
-  currentUser,
-  onSignInCustomer,
-  onSignOutCustomer,
   onClose,
   onTrackOrder,
   onOrdersCountChange,
@@ -48,7 +42,7 @@ export function MyOrdersDrawer({
                 Pesanan Saya
               </h2>
               <p className="text-[11px] text-[#64748B]">
-                Status antrian & ACC admin terupdate otomatis
+                Tampil otomatis tanpa login · status antrian &amp; ACC terupdate otomatis
               </p>
             </div>
           </div>
@@ -65,9 +59,6 @@ export function MyOrdersDrawer({
         <div className="flex-1 overflow-y-auto px-5 py-4">
           <MyOrdersView
             settings={settings}
-            currentUser={currentUser}
-            onSignInCustomer={onSignInCustomer}
-            onSignOutCustomer={onSignOutCustomer}
             onTrackOrder={(orderCode) => {
               onClose();
               onTrackOrder(orderCode);

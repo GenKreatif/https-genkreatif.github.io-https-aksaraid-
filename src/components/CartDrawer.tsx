@@ -3,7 +3,6 @@ import {
   Check,
   CheckCircle2,
   Copy,
-  LogIn,
   MessageCircle,
   Minus,
   Plus,
@@ -18,7 +17,7 @@ import type {
   SavedOrder,
   StoreSettings,
 } from '../types';
-import { extractFriendlyError } from '../firebase';
+import { extractFriendlyError } from '../utils/errors';
 import { submitServerOrder } from '../utils/api';
 import {
   buildWhatsAppOrderMessage,
@@ -34,8 +33,6 @@ interface CartDrawerProps {
   items: CartItem[];
   settings: StoreSettings;
   lastOrder: SavedOrder | null;
-  currentUser: { uid: string; email: string | null; displayName: string | null } | null;
-  onSignInCustomer: () => Promise<unknown>;
   onClose: () => void;
   onUpdateQty: (productId: string, delta: number) => void;
   onRemoveItem: (productId: string) => void;
@@ -52,8 +49,6 @@ export function CartDrawer({
   items,
   settings,
   lastOrder,
-  currentUser,
-  onSignInCustomer,
   onClose,
   onUpdateQty,
   onRemoveItem,
@@ -63,7 +58,7 @@ export function CartDrawer({
   onOpenMyOrders,
 }: CartDrawerProps) {
   const [customer, setCustomer] = useState<CustomerOrderInfo>({
-    name: currentUser?.displayName || '',
+    name: '',
     phone: '',
     deadline: '',
     paymentMethod: 'Transfer Bank',
@@ -74,7 +69,6 @@ export function CartDrawer({
   const [orderCode, setOrderCode] = useState(() => generateOrderCode());
   const [showReceipt, setShowReceipt] = useState(false);
   const [submitting, setSubmitting] = useState(false);
-  const [signingIn, setSigningIn] = useState(false);
   const [nameError, setNameError] = useState('');
   const [syncError, setSyncError] = useState('');
 
@@ -108,54 +102,14 @@ export function CartDrawer({
     }
   };
 
-  const handleGoogleSignIn = async () => {
-    setSigningIn(true);
-    setNameError('');
-    setSyncError('');
-    try {
-      const user = (await onSignInCustomer()) as { displayName?: string | null } | undefined;
-      if (user?.displayName && !customer.name.trim()) {
-        setCustomer((c) => ({ ...c, name: user.displayName || '' }));
-      }
-    } catch (err: unknown) {
-      setSyncError(extractFriendlyError(err, 'Gagal login dengan Google.'));
-    } finally {
-      setSigningIn(false);
-    }
-  };
-
   const handleCheckoutSubmit = async () => {
     setNameError('');
     setSyncError('');
-    let activeUser = currentUser;
-    if (!activeUser) {
-      setSigningIn(true);
-      try {
-        const user = (await onSignInCustomer()) as
-          | { uid?: string; email?: string | null; displayName?: string | null }
-          | undefined;
-        if (user?.displayName && !customer.name.trim()) {
-          setCustomer((c) => ({ ...c, name: user.displayName || '' }));
-        }
-        activeUser = {
-          uid: user?.uid || 'google-user',
-          email: user?.email ?? null,
-          displayName: user?.displayName ?? null,
-        };
-      } catch (err: unknown) {
-        setSyncError(
-          extractFriendlyError(
-            err,
-            'Gagal login dengan Google. Anda tetap bisa klik "Kirim ke WA tanpa login" di bawah.'
-          )
-        );
-        return;
-      } finally {
-        setSigningIn(false);
-      }
+    const finalName = customer.name.trim();
+    if (!finalName) {
+      setNameError('Mohon isi nama lengkap terlebih dahulu.');
+      return;
     }
-
-    const finalName = customer.name.trim() || activeUser?.displayName || 'Pelanggan';
     setSubmitting(true);
 
     try {
@@ -559,17 +513,6 @@ export function CartDrawer({
         {/* Sticky Footer */}
         {!activeReceipt && items.length > 0 && (
           <div className="border-t border-[#E2E8F0] bg-white px-6 py-4 space-y-2.5">
-            {currentUser ? (
-              <p className="text-xs text-[#52607A]">
-                Checkout sebagai <strong className="text-[#0B1B33]">{currentUser.email}</strong>
-              </p>
-            ) : (
-              <p className="text-xs text-[#92400E] bg-[#FFFBEB] border border-[#FDE68A] rounded-lg px-3 py-2">
-                Saat klik <strong>Checkout &amp; Kirim ke WA</strong>, Anda akan diminta login Google
-                sebentar agar pesanan otomatis terdaftar di <strong>Pesanan Saya</strong> dan bisa
-                di-ACC server.
-              </p>
-            )}
             {syncError && (
               <p className="text-xs font-medium text-[#B91C1C]">{syncError}</p>
             )}
@@ -581,40 +524,13 @@ export function CartDrawer({
             </div>
             <button
               type="button"
-              disabled={submitting || signingIn}
+              disabled={submitting}
               onClick={() => void handleCheckoutSubmit()}
               className="flex min-h-11 w-full items-center justify-center gap-2 rounded-lg bg-[#16A34A] px-5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#15803D] disabled:opacity-60 cursor-pointer"
             >
               <MessageCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
-              <span>
-                {signingIn
-                  ? 'Membuka Google...'
-                  : submitting
-                    ? 'Mencatat & Membuka WA...'
-                    : 'Checkout & Kirim ke WA'}
-              </span>
+              <span>{submitting ? 'Mencatat & Membuka WA...' : 'Checkout & Kirim ke WA'}</span>
             </button>
-            {!currentUser && (
-              <div className="flex flex-col items-center gap-1 pt-0.5">
-                <a
-                  href={waUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="text-xs font-medium text-[#52607A] underline underline-offset-4 hover:text-[#0B1B33]"
-                >
-                  Atau kirim langsung ke WA tanpa login (tidak tercatat di Pesanan Saya)
-                </a>
-                <button
-                  type="button"
-                  disabled={signingIn}
-                  onClick={() => void handleGoogleSignIn()}
-                  className="inline-flex items-center gap-1 text-[11px] font-medium text-[#0B1B33] hover:text-[#B38118] cursor-pointer"
-                >
-                  <LogIn className="h-3 w-3" aria-hidden="true" />
-                  <span>Login Google dulu</span>
-                </button>
-              </div>
-            )}
           </div>
         )}
       </aside>

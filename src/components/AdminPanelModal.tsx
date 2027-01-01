@@ -40,12 +40,12 @@ import {
   exportStoreBackup,
   fetchAdminOrders,
   fetchAdminReviews,
+  fetchAuthStatus,
   importStoreBackup,
-  isCatalogSeededInFirestore,
+  loginAdmin,
   logoutAdmin,
   resetCatalog,
-  seedInitialCatalogToFirebase,
-  signInAdminWithGoogle,
+  setupAdminPassword,
   subscribeAdminOrders,
   updateContentDocs,
   updateOrderStatus,
@@ -54,7 +54,7 @@ import {
   updateReviewApproval,
   updateStoreSettings,
 } from '../utils/api';
-import { BOOTSTRAPPED_ADMIN_EMAIL, extractFriendlyError } from '../firebase';
+import { extractFriendlyError } from '../utils/errors';
 import { processUploadedImage } from '../utils/imageUpload';
 import {
   diagnoseImageUrl,
@@ -73,7 +73,6 @@ import { computeRatingStats, StarRatingDisplay } from './StarRating';
 interface AdminPanelModalProps {
   store: StorefrontPayload;
   token: string | null;
-  adminEmail?: string | null;
   onTokenChange: (nextToken: string | null) => void;
   onStoreChange: (nextStore: StorefrontPayload) => void;
   onClose: () => void;
@@ -167,16 +166,16 @@ function productToDraft(p: Product): ProductDraft {
 export function AdminPanelModal({
   store,
   token,
-  adminEmail,
   onTokenChange,
   onStoreChange,
   onClose,
 }: AdminPanelModalProps) {
   const [authError, setAuthError] = useState('');
   const [authLoading, setAuthLoading] = useState(false);
-  const [seededInCloud, setSeededInCloud] = useState<boolean | null>(
-    isCatalogSeededInFirestore()
-  );
+  const [authStatusLoading, setAuthStatusLoading] = useState(!token);
+  const [setupRequired, setSetupRequired] = useState(false);
+  const [passwordInput, setPasswordInput] = useState('');
+  const [confirmPasswordInput, setConfirmPasswordInput] = useState('');
 
   const [activeTab, setActiveTab] = useState<AdminTab>('products');
   const [notice, setNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
@@ -240,8 +239,28 @@ export function AdminPanelModal({
   }, [store.faqs, store.legal]);
 
   useEffect(() => {
-    setSeededInCloud(isCatalogSeededInFirestore());
-  }, [store.products.length, token]);
+    if (token) {
+      setAuthStatusLoading(false);
+      return;
+    }
+    let active = true;
+    setAuthStatusLoading(true);
+    fetchAuthStatus(null)
+      .then((status) => {
+        if (!active) return;
+        setSetupRequired(Boolean(status.setupRequired));
+      })
+      .catch(() => {
+        if (!active) return;
+        setSetupRequired(false);
+      })
+      .finally(() => {
+        if (active) setAuthStatusLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [token]);
 
   useEffect(() => {
     if (!token) {
@@ -252,6 +271,7 @@ export function AdminPanelModal({
     let active = true;
     setOrdersLoading(true);
     const unsubscribe = subscribeAdminOrders(
+      token,
       (list) => {
         if (!active) return;
         setOrders(list);
@@ -313,36 +333,48 @@ export function AdminPanelModal({
     }
   };
 
-  const handleGoogleSignIn = async () => {
+  const handlePasswordSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
     setAuthError('');
+    const cleanPassword = passwordInput.trim();
+    if (!cleanPassword) {
+      setAuthError('Mohon masukkan password admin.');
+      return;
+    }
+    if (setupRequired) {
+      if (cleanPassword.length < 6) {
+        setAuthError('Password admin minimal 6 karakter.');
+        return;
+      }
+      if (cleanPassword !== confirmPasswordInput.trim()) {
+        setAuthError('Konfirmasi password tidak cocok.');
+        return;
+      }
+    }
     setAuthLoading(true);
     try {
-      const user = await signInAdminWithGoogle();
-      onTokenChange(user.uid);
-      showNotice('ok', `Berhasil masuk sebagai ${user.email || 'Admin'}.`);
+      const res = setupRequired
+        ? await setupAdminPassword(cleanPassword)
+        : await loginAdmin(cleanPassword);
+      setPasswordInput('');
+      setConfirmPasswordInput('');
+      setSetupRequired(false);
+      onTokenChange(res.token);
+      showNotice(
+        'ok',
+        setupRequired
+          ? 'Password admin berhasil dibuat dan Anda sudah masuk.'
+          : 'Berhasil masuk ke Panel Admin.'
+      );
     } catch (err: unknown) {
       setAuthError(
         extractFriendlyError(
           err,
-          'Gagal masuk dengan Google. Pastikan pop-up diizinkan dan domain sudah terdaftar di Firebase.'
+          setupRequired ? 'Gagal membuat password admin.' : 'Password admin salah.'
         )
       );
     } finally {
       setAuthLoading(false);
-    }
-  };
-
-  const handleSeedToFirebase = async () => {
-    setBusy(true);
-    try {
-      const next = await seedInitialCatalogToFirebase(store);
-      onStoreChange(next);
-      setSeededInCloud(true);
-      showNotice('ok', 'Seluruh katalog & pengaturan berhasil dipublikasikan ke Firebase.');
-    } catch (err: unknown) {
-      showNotice('err', extractFriendlyError(err, 'Gagal menyinkronkan katalog ke Firebase.'));
-    } finally {
-      setBusy(false);
     }
   };
 
@@ -740,16 +772,11 @@ export function AdminPanelModal({
               id="admin-panel-title"
               className="truncate font-display text-lg font-bold text-[#0B1B33]"
             >
-              Panel Admin — Kelola Toko & Firebase
+              Panel Admin — Kelola Toko
             </h2>
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            {token && adminEmail && (
-              <span className="hidden sm:inline text-xs font-medium text-[#52607A] truncate max-w-[200px]">
-                {adminEmail}
-              </span>
-            )}
             {token && (
               <button
                 type="button"
@@ -771,44 +798,82 @@ export function AdminPanelModal({
           </div>
         </div>
 
-        {/* Auth Gate — Firebase Google Sign-In */}
+        {/* Auth Gate — Server Password Login / First-Run Setup */}
         {!token ? (
           <div className="flex flex-1 items-center justify-center overflow-y-auto p-6 sm:p-10">
-            <div className="w-full max-w-md space-y-5 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-6">
+            <form
+              onSubmit={(e) => void handlePasswordSubmit(e)}
+              className="w-full max-w-md space-y-5 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-6"
+            >
               <div>
                 <h3 className="font-display text-lg font-bold text-[#0B1B33]">
-                  Masuk ke Panel Admin
+                  {setupRequired ? 'Buat Password Admin Pertama' : 'Masuk ke Panel Admin'}
                 </h3>
                 <p className="mt-1.5 text-sm leading-relaxed text-[#4E5E77]">
-                  Masuk menggunakan akun Google admin (<strong>{BOOTSTRAPPED_ADMIN_EMAIL}</strong>)
-                  untuk mengelola produk, harga, ulasan, dan pesanan yang tersimpan permanen di Firebase.
+                  {setupRequired
+                    ? 'Atur password admin sekali saja (minimal 6 karakter). Setelah itu hanya Anda yang bisa menambah produk, meng-ACC pesanan, dan mengelola ulasan.'
+                    : 'Masukkan password admin untuk menambah produk, meng-ACC pesanan, dan mengelola ulasan agar langsung terlihat oleh semua pengunjung.'}
                 </p>
               </div>
 
-              {authError && (
-                <p className="rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-3 py-2 text-xs font-medium text-[#B91C1C]">
-                  {authError}
+              {authStatusLoading ? (
+                <p className="py-4 text-center text-sm text-[#52607A]">
+                  Memeriksa status keamanan server...
                 </p>
+              ) : (
+                <>
+                  <label className="block text-sm">
+                    <span className="font-medium text-[#0B1B33]">
+                      {setupRequired ? 'Password Admin Baru' : 'Password Admin'}
+                    </span>
+                    <input
+                      type="password"
+                      value={passwordInput}
+                      onChange={(e) => setPasswordInput(e.target.value)}
+                      autoComplete={setupRequired ? 'new-password' : 'current-password'}
+                      autoFocus
+                      placeholder={setupRequired ? 'Minimal 6 karakter' : 'Masukkan password admin'}
+                      className="mt-1.5 w-full rounded-lg border border-[#CBD5E1] bg-white px-3.5 py-2.5 text-sm text-[#0B1B33] focus:border-[#0B1B33] focus:outline-none"
+                    />
+                  </label>
+
+                  {setupRequired && (
+                    <label className="block text-sm">
+                      <span className="font-medium text-[#0B1B33]">Konfirmasi Password</span>
+                      <input
+                        type="password"
+                        value={confirmPasswordInput}
+                        onChange={(e) => setConfirmPasswordInput(e.target.value)}
+                        autoComplete="new-password"
+                        placeholder="Ulangi password admin"
+                        className="mt-1.5 w-full rounded-lg border border-[#CBD5E1] bg-white px-3.5 py-2.5 text-sm text-[#0B1B33] focus:border-[#0B1B33] focus:outline-none"
+                      />
+                    </label>
+                  )}
+
+                  {authError && (
+                    <p className="rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-3 py-2 text-xs font-medium text-[#B91C1C]">
+                      {authError}
+                    </p>
+                  )}
+
+                  <button
+                    type="submit"
+                    disabled={authLoading}
+                    className="flex min-h-11 w-full items-center justify-center gap-2 rounded-lg bg-[#071A36] px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#0C2850] disabled:opacity-60 cursor-pointer"
+                  >
+                    <Lock className="h-4 w-4 text-[#F2C450]" aria-hidden="true" />
+                    <span>
+                      {authLoading
+                        ? 'Memverifikasi...'
+                        : setupRequired
+                          ? 'Simpan Password & Masuk'
+                          : 'Masuk ke Panel Admin'}
+                    </span>
+                  </button>
+                </>
               )}
-
-              <button
-                type="button"
-                disabled={authLoading}
-                onClick={() => void handleGoogleSignIn()}
-                className="flex min-h-11 w-full items-center justify-center gap-2.5 rounded-lg bg-[#071A36] px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#0C2850] disabled:opacity-60 cursor-pointer"
-              >
-                <Lock className="h-4 w-4 text-[#F2C450]" aria-hidden="true" />
-                <span>
-                  {authLoading ? 'Membuka Google Sign-In...' : 'Masuk dengan Google (Admin)'}
-                </span>
-              </button>
-
-              <p className="text-xs leading-relaxed text-[#52607A]">
-                Catatan: Untuk login Google dari GitHub Pages, pastikan domain{' '}
-                <strong>genkreatif.github.io</strong> sudah ditambahkan di Firebase Console →
-                Authentication → Settings → Authorized domains.
-              </p>
-            </div>
+            </form>
           </div>
         ) : (
           <>
@@ -873,27 +938,6 @@ export function AdminPanelModal({
               {/* TAB: PRODUCTS LIST */}
               {activeTab === 'products' && !editingDraft && (
                 <div className="space-y-4">
-                  {seededInCloud === false && (
-                    <div className="flex flex-col gap-3 rounded-xl border border-[#F59E0B]/50 bg-[#FFFBEB] p-4 sm:flex-row sm:items-center sm:justify-between">
-                      <div>
-                        <p className="text-sm font-semibold text-[#92400E]">
-                          Katalog belum dipublikasikan ke Firebase
-                        </p>
-                        <p className="mt-0.5 text-xs text-[#92400E]/90">
-                          Klik tombol di samping sekali saja agar 5 produk aktif, pengaturan WhatsApp,
-                          dan jumlah pesanan mulai tersimpan permanen untuk semua pengunjung.
-                        </p>
-                      </div>
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => void handleSeedToFirebase()}
-                        className="inline-flex min-h-9 shrink-0 items-center justify-center rounded-lg bg-[#B38118] px-4 py-2 text-xs font-semibold text-white hover:bg-[#966C13] disabled:opacity-60 cursor-pointer whitespace-nowrap"
-                      >
-                        {busy ? 'Menyinkronkan...' : 'Publikasikan Katalog ke Firebase'}
-                      </button>
-                    </div>
-                  )}
                   <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                     <div className="relative w-full sm:w-72">
                       <Search
@@ -2139,15 +2183,6 @@ export function AdminPanelModal({
                       Password admin serta kontak pelanggan tetap aman terpisah.
                     </p>
                     <div className="flex flex-wrap items-center gap-3 pt-1">
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => void handleSeedToFirebase()}
-                        className="inline-flex min-h-10 items-center gap-2 rounded-lg bg-[#B38118] px-4 py-2 text-sm font-semibold text-white hover:bg-[#966C13] disabled:opacity-60 cursor-pointer"
-                      >
-                        <Upload className="h-4 w-4" />
-                        <span>Sinkronkan Katalog ke Firebase</span>
-                      </button>
                       <button
                         type="button"
                         onClick={() => void handleExport()}

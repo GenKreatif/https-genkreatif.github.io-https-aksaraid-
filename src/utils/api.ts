@@ -12,52 +12,176 @@ import type {
   StorefrontPayload,
   StoreSettings,
 } from '../types';
-import {
-  firebaseApi,
-  getCachedStorefront,
-  isCatalogSeededInFirestore,
-  normalizeOrderCode,
-  signInAdminWithGoogle,
-  signInCustomerWithGoogle,
-  signOutAdminGoogle,
-  subscribeAdminAuth,
-  subscribeAdminOrders,
-  subscribeCustomerAuth,
-  subscribeMyOrders,
-} from './firebaseStore';
+import { getOrCreateDeviceId } from './device';
+import { isStaticModeEnv, staticApi } from './staticStore';
 
-export const isFirebaseEnabled = true;
-export {
-  getCachedStorefront,
-  isCatalogSeededInFirestore,
-  normalizeOrderCode,
-  signInAdminWithGoogle,
-  signInCustomerWithGoogle,
-  signOutAdminGoogle,
-  subscribeAdminAuth,
-  subscribeAdminOrders,
-  subscribeCustomerAuth,
-  subscribeMyOrders,
-};
+const STOREFRONT_CACHE_KEY = 'aksara_storefront_cache_v2';
+const ORDERS_POLL_INTERVAL_MS = 15_000;
 
-export async function seedInitialCatalogToFirebase(
-  source?: StorefrontPayload
-): Promise<StorefrontPayload> {
-  return firebaseApi.seedInitialCatalogToFirebase(source);
+let memoryStorefrontCache: StorefrontPayload | null = null;
+
+function writeStorefrontCache(payload: StorefrontPayload): void {
+  memoryStorefrontCache = payload;
+  try {
+    localStorage.setItem(STOREFRONT_CACHE_KEY, JSON.stringify(payload));
+  } catch {
+    // Ignore localStorage quota issues; in-memory cache stays active
+  }
 }
 
-export async function fetchStorefront(options?: {
-  force?: boolean;
-}): Promise<StorefrontPayload> {
-  return firebaseApi.fetchStorefront(options);
+export function getCachedStorefront(): StorefrontPayload | null {
+  if (memoryStorefrontCache) return memoryStorefrontCache;
+  try {
+    const raw = localStorage.getItem(STOREFRONT_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as StorefrontPayload;
+    if (parsed && Array.isArray(parsed.products)) {
+      memoryStorefrontCache = parsed;
+      return parsed;
+    }
+  } catch {
+    // Ignore storage read errors
+  }
+  return null;
+}
+
+export function normalizeOrderCode(raw: string): string {
+  const compact = raw.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const withPrefix = compact.match(/^AKS(\d{6})(\d{4})$/);
+  if (withPrefix) {
+    return `AKS-${withPrefix[1]}-${withPrefix[2]}`;
+  }
+  const digitsOnly = compact.match(/^(\d{6})(\d{4})$/);
+  if (digitsOnly) {
+    return `AKS-${digitsOnly[1]}-${digitsOnly[2]}`;
+  }
+  return raw.trim().toUpperCase();
+}
+
+async function apiRequest<T>(
+  url: string,
+  options: RequestInit = {},
+  token?: string | null
+): Promise<T> {
+  const headers = new Headers(options.headers);
+  if (options.body && !(options.body instanceof FormData) && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+  if (token) {
+    headers.set('Authorization', `Bearer ${token}`);
+  }
+  const res = await fetch(url, { ...options, headers });
+  const contentType = res.headers.get('content-type') || '';
+  if (!res.ok) {
+    if (contentType.includes('application/json')) {
+      const body = (await res.json().catch(() => null)) as { error?: string } | null;
+      throw new Error(body?.error || `Permintaan gagal (${res.status}).`);
+    }
+    throw new Error(`Server mengembalikan status ${res.status}.`);
+  }
+  return (await res.json()) as T;
+}
+
+export async function fetchStorefront(): Promise<StorefrontPayload> {
+  if (isStaticModeEnv()) {
+    const data = await staticApi.fetchStorefront();
+    writeStorefrontCache(data);
+    return data;
+  }
+  const data = await apiRequest<StorefrontPayload>('/api/storefront', {
+    cache: 'no-store',
+  });
+  writeStorefrontCache(data);
+  return data;
 }
 
 export async function lookupOrderStatus(code: string): Promise<PublicOrderLookup> {
-  return firebaseApi.lookupOrderStatus(code);
+  const normalized = normalizeOrderCode(code);
+  if (isStaticModeEnv()) {
+    return staticApi.lookupOrderStatus(normalized);
+  }
+  return apiRequest<PublicOrderLookup>(`/api/orders/${encodeURIComponent(normalized)}`);
 }
 
 export async function fetchMyOrders(): Promise<SavedOrder[]> {
-  return firebaseApi.fetchMyOrders();
+  if (isStaticModeEnv()) {
+    return staticApi.fetchMyOrders();
+  }
+  const deviceId = getOrCreateDeviceId();
+  const res = await apiRequest<{ orders: SavedOrder[] }>('/api/my-orders', {
+    headers: { 'X-Device-Id': deviceId },
+    cache: 'no-store',
+  });
+  return res.orders;
+}
+
+export function subscribeMyOrders(
+  onOrders: (orders: SavedOrder[]) => void,
+  onError: (err: unknown) => void
+): () => void {
+  let cancelled = false;
+
+  const load = async () => {
+    try {
+      const list = await fetchMyOrders();
+      if (!cancelled) onOrders(list);
+    } catch (err) {
+      if (!cancelled) onError(err);
+    }
+  };
+
+  void load();
+  if (isStaticModeEnv()) {
+    return () => {
+      cancelled = true;
+    };
+  }
+
+  const timer = window.setInterval(() => {
+    if (document.visibilityState === 'visible') {
+      void load();
+    }
+  }, ORDERS_POLL_INTERVAL_MS);
+
+  return () => {
+    cancelled = true;
+    window.clearInterval(timer);
+  };
+}
+
+export function subscribeAdminOrders(
+  token: string,
+  onOrders: (orders: SavedOrder[]) => void,
+  onError: (err: unknown) => void
+): () => void {
+  let cancelled = false;
+
+  const load = async () => {
+    try {
+      const res = await fetchAdminOrders(token);
+      if (!cancelled) onOrders(res.orders);
+    } catch (err) {
+      if (!cancelled) onError(err);
+    }
+  };
+
+  void load();
+  if (isStaticModeEnv()) {
+    return () => {
+      cancelled = true;
+    };
+  }
+
+  const timer = window.setInterval(() => {
+    if (document.visibilityState === 'visible') {
+      void load();
+    }
+  }, ORDERS_POLL_INTERVAL_MS);
+
+  return () => {
+    cancelled = true;
+    window.clearInterval(timer);
+  };
 }
 
 export async function submitServerOrder(payload: {
@@ -68,135 +192,279 @@ export async function submitServerOrder(payload: {
   paymentMethod: PaymentMethod;
   notes: string;
 }): Promise<SavedOrder> {
-  return firebaseApi.submitOrder(payload);
+  if (isStaticModeEnv()) {
+    return staticApi.submitOrder(payload);
+  }
+  const deviceId = getOrCreateDeviceId();
+  return apiRequest<SavedOrder>('/api/orders', {
+    method: 'POST',
+    headers: { 'X-Device-Id': deviceId },
+    body: JSON.stringify(payload),
+  });
 }
 
 export async function fetchAuthStatus(token: string | null): Promise<AuthStatusPayload> {
-  return {
-    setupRequired: false,
-    envOverride: false,
-    authenticated: Boolean(token),
-  };
+  if (isStaticModeEnv()) {
+    return staticApi.fetchAuthStatus(token);
+  }
+  return apiRequest<AuthStatusPayload>('/api/auth/status', { cache: 'no-store' }, token);
 }
 
-export async function setupAdminPassword(_password: string): Promise<{ token: string }> {
-  const user = await signInAdminWithGoogle();
-  return { token: user.uid };
+export async function setupAdminPassword(password: string): Promise<{ token: string }> {
+  if (isStaticModeEnv()) {
+    return staticApi.setupAdminPassword(password);
+  }
+  return apiRequest<{ token: string }>('/api/auth/setup', {
+    method: 'POST',
+    body: JSON.stringify({ password }),
+  });
 }
 
-export async function loginAdmin(_password: string): Promise<{ token: string }> {
-  const user = await signInAdminWithGoogle();
-  return { token: user.uid };
+export async function loginAdmin(password: string): Promise<{ token: string }> {
+  if (isStaticModeEnv()) {
+    return staticApi.loginAdmin(password);
+  }
+  return apiRequest<{ token: string }>('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ password }),
+  });
 }
 
-export async function logoutAdmin(_token: string): Promise<{ ok: boolean }> {
-  await signOutAdminGoogle();
-  return { ok: true };
+export async function logoutAdmin(token: string): Promise<{ ok: boolean }> {
+  if (isStaticModeEnv()) {
+    return staticApi.logoutAdmin();
+  }
+  return apiRequest<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }, token);
 }
 
 export async function updateStoreSettings(
-  _token: string,
+  token: string,
   settings: StoreSettings
 ): Promise<StorefrontPayload> {
-  return firebaseApi.updateStoreSettings(settings);
+  const next = isStaticModeEnv()
+    ? await staticApi.updateStoreSettings(token, settings)
+    : await apiRequest<StorefrontPayload>(
+        '/api/admin/settings',
+        { method: 'PUT', body: JSON.stringify(settings) },
+        token
+      );
+  writeStorefrontCache(next);
+  return next;
 }
 
 export async function updateContentDocs(
-  _token: string,
+  token: string,
   payload: { faqs: FaqItem[]; legal: LegalDocs }
 ): Promise<StorefrontPayload> {
-  return firebaseApi.updateContentDocs(payload);
+  const next = isStaticModeEnv()
+    ? await staticApi.updateContentDocs(token, payload)
+    : await apiRequest<StorefrontPayload>(
+        '/api/admin/content',
+        { method: 'PUT', body: JSON.stringify(payload) },
+        token
+      );
+  writeStorefrontCache(next);
+  return next;
 }
 
 export async function createPortfolioItem(
-  _token: string,
+  token: string,
   item: Omit<PortfolioItem, 'id'>
 ): Promise<StorefrontPayload> {
-  return firebaseApi.createPortfolioItem(item);
+  const next = isStaticModeEnv()
+    ? await staticApi.createPortfolioItem(token, item)
+    : await apiRequest<StorefrontPayload>(
+        '/api/admin/portfolio',
+        { method: 'POST', body: JSON.stringify(item) },
+        token
+      );
+  writeStorefrontCache(next);
+  return next;
 }
 
 export async function deletePortfolioItem(
-  _token: string,
+  token: string,
   id: string
 ): Promise<StorefrontPayload> {
-  return firebaseApi.deletePortfolioItem(id);
+  const next = isStaticModeEnv()
+    ? await staticApi.deletePortfolioItem(token, id)
+    : await apiRequest<StorefrontPayload>(
+        `/api/admin/portfolio/${encodeURIComponent(id)}`,
+        { method: 'DELETE' },
+        token
+      );
+  writeStorefrontCache(next);
+  return next;
 }
 
 export async function createCategory(
-  _token: string,
+  token: string,
   name: string
 ): Promise<StorefrontPayload> {
-  return firebaseApi.createCategory(name);
+  const next = isStaticModeEnv()
+    ? await staticApi.createCategory(token, name)
+    : await apiRequest<StorefrontPayload>(
+        '/api/admin/categories',
+        { method: 'POST', body: JSON.stringify({ name }) },
+        token
+      );
+  writeStorefrontCache(next);
+  return next;
 }
 
 export async function deleteCategory(
-  _token: string,
+  token: string,
   name: string
 ): Promise<StorefrontPayload> {
-  return firebaseApi.deleteCategory(name);
+  const next = isStaticModeEnv()
+    ? await staticApi.deleteCategory(token, name)
+    : await apiRequest<StorefrontPayload>(
+        `/api/admin/categories/${encodeURIComponent(name)}`,
+        { method: 'DELETE' },
+        token
+      );
+  writeStorefrontCache(next);
+  return next;
 }
 
 export async function createProduct(
-  _token: string,
+  token: string,
   product: Omit<Product, 'id'>
 ): Promise<StorefrontPayload> {
-  return firebaseApi.createProduct(product);
+  const next = isStaticModeEnv()
+    ? await staticApi.createProduct(token, product)
+    : await apiRequest<StorefrontPayload>(
+        '/api/admin/products',
+        { method: 'POST', body: JSON.stringify(product) },
+        token
+      );
+  writeStorefrontCache(next);
+  return next;
 }
 
 export async function updateProduct(
-  _token: string,
+  token: string,
   id: string,
   product: Omit<Product, 'id'>
 ): Promise<StorefrontPayload> {
-  return firebaseApi.updateProduct(id, product);
+  const next = isStaticModeEnv()
+    ? await staticApi.updateProduct(token, id, product)
+    : await apiRequest<StorefrontPayload>(
+        `/api/admin/products/${encodeURIComponent(id)}`,
+        { method: 'PUT', body: JSON.stringify(product) },
+        token
+      );
+  writeStorefrontCache(next);
+  return next;
 }
 
 export async function deleteProduct(
-  _token: string,
+  token: string,
   id: string
 ): Promise<StorefrontPayload> {
-  return firebaseApi.deleteProduct(id);
+  const next = isStaticModeEnv()
+    ? await staticApi.deleteProduct(token, id)
+    : await apiRequest<StorefrontPayload>(
+        `/api/admin/products/${encodeURIComponent(id)}`,
+        { method: 'DELETE' },
+        token
+      );
+  writeStorefrontCache(next);
+  return next;
 }
 
-export async function resetCatalog(_token: string): Promise<StorefrontPayload> {
-  return firebaseApi.resetCatalog();
+export async function resetCatalog(token: string): Promise<StorefrontPayload> {
+  const next = isStaticModeEnv()
+    ? await staticApi.resetCatalog(token)
+    : await apiRequest<StorefrontPayload>(
+        '/api/admin/catalog/reset',
+        { method: 'POST' },
+        token
+      );
+  writeStorefrontCache(next);
+  return next;
 }
 
 export async function fetchAdminOrders(
-  _token: string
+  token: string
 ): Promise<{ orders: SavedOrder[] }> {
-  return firebaseApi.fetchAdminOrders();
+  if (isStaticModeEnv()) {
+    return staticApi.fetchAdminOrders(token);
+  }
+  return apiRequest<{ orders: SavedOrder[] }>(
+    '/api/admin/orders',
+    { cache: 'no-store' },
+    token
+  );
 }
 
 export async function updateOrderStatus(
-  _token: string,
+  token: string,
   code: string,
   status: OrderStatus
 ): Promise<{ orders: SavedOrder[] }> {
-  return firebaseApi.updateOrderStatus(code, status);
+  if (isStaticModeEnv()) {
+    return staticApi.updateOrderStatus(token, code, status);
+  }
+  return apiRequest<{ orders: SavedOrder[] }>(
+    `/api/admin/orders/${encodeURIComponent(code)}`,
+    { method: 'PATCH', body: JSON.stringify({ status }) },
+    token
+  );
 }
 
 export async function confirmAllQueuedOrders(
-  _token: string
+  token: string
 ): Promise<{ confirmedCount: number; orders: SavedOrder[] }> {
-  return firebaseApi.confirmAllQueuedOrders();
+  if (isStaticModeEnv()) {
+    return staticApi.confirmAllQueuedOrders(token);
+  }
+  return apiRequest<{ confirmedCount: number; orders: SavedOrder[] }>(
+    '/api/admin/orders/confirm-all',
+    { method: 'POST' },
+    token
+  );
 }
 
-export async function exportStoreBackup(_token: string): Promise<Blob> {
-  return firebaseApi.exportStoreBackup();
+export async function exportStoreBackup(token: string): Promise<Blob> {
+  if (isStaticModeEnv()) {
+    return staticApi.exportStoreBackup(token);
+  }
+  const res = await fetch('/api/admin/export', {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!res.ok) {
+    throw new Error('Gagal mengunduh file backup dari server.');
+  }
+  return res.blob();
 }
 
 export async function importStoreBackup(
-  _token: string,
+  token: string,
   payload: unknown
 ): Promise<StorefrontPayload> {
-  return firebaseApi.importStoreBackup(payload);
+  const next = isStaticModeEnv()
+    ? await staticApi.importStoreBackup(token, payload)
+    : await apiRequest<StorefrontPayload>(
+        '/api/admin/import',
+        { method: 'POST', body: JSON.stringify(payload) },
+        token
+      );
+  writeStorefrontCache(next);
+  return next;
 }
 
 export async function recordProductOrderClick(
   productId: string
 ): Promise<StorefrontPayload> {
-  return firebaseApi.recordOrderClick(productId);
+  const next = isStaticModeEnv()
+    ? await staticApi.recordOrderClick(productId)
+    : await apiRequest<StorefrontPayload>(
+        `/api/products/${encodeURIComponent(productId)}/order-click`,
+        { method: 'POST' }
+      );
+  writeStorefrontCache(next);
+  return next;
 }
 
 export async function submitProductReview(
@@ -208,37 +476,74 @@ export async function submitProductReview(
     imageUrl?: string;
   }
 ): Promise<{ store: StorefrontPayload; pendingModeration: boolean }> {
-  return firebaseApi.submitProductReview(productId, payload);
+  const res = isStaticModeEnv()
+    ? await staticApi.submitProductReview(productId, payload)
+    : await apiRequest<{ store: StorefrontPayload; pendingModeration: boolean }>(
+        `/api/products/${encodeURIComponent(productId)}/reviews`,
+        { method: 'POST', body: JSON.stringify(payload) }
+      );
+  writeStorefrontCache(res.store);
+  return res;
 }
 
 export async function fetchAdminReviews(
-  _token: string
+  token: string
 ): Promise<{ reviews: AdminReviewEntry[] }> {
-  return firebaseApi.fetchAdminReviews();
+  if (isStaticModeEnv()) {
+    return staticApi.fetchAdminReviews(token);
+  }
+  return apiRequest<{ reviews: AdminReviewEntry[] }>(
+    '/api/admin/reviews',
+    { cache: 'no-store' },
+    token
+  );
 }
 
 export async function updateReviewApproval(
-  _token: string,
+  token: string,
   productId: string,
   reviewId: string,
   approved: boolean
 ): Promise<{ reviews: AdminReviewEntry[]; store: StorefrontPayload }> {
-  return firebaseApi.updateReviewApproval(productId, reviewId, approved);
+  const res = isStaticModeEnv()
+    ? await staticApi.updateReviewApproval(token, productId, reviewId, approved)
+    : await apiRequest<{ reviews: AdminReviewEntry[]; store: StorefrontPayload }>(
+        `/api/admin/reviews/${encodeURIComponent(productId)}/${encodeURIComponent(reviewId)}`,
+        { method: 'PATCH', body: JSON.stringify({ approved }) },
+        token
+      );
+  writeStorefrontCache(res.store);
+  return res;
 }
 
 export async function deleteProductReview(
-  _token: string,
+  token: string,
   productId: string,
   reviewId: string
 ): Promise<{ reviews: AdminReviewEntry[]; store: StorefrontPayload }> {
-  return firebaseApi.deleteProductReview(productId, reviewId);
+  const res = isStaticModeEnv()
+    ? await staticApi.deleteProductReview(token, productId, reviewId)
+    : await apiRequest<{ reviews: AdminReviewEntry[]; store: StorefrontPayload }>(
+        `/api/admin/reviews/${encodeURIComponent(productId)}/${encodeURIComponent(reviewId)}`,
+        { method: 'DELETE' },
+        token
+      );
+  writeStorefrontCache(res.store);
+  return res;
 }
 
 export async function updateProductImage(
-  _token: string,
+  token: string,
   productId: string,
   imageUrl: string
 ): Promise<StorefrontPayload> {
-  return firebaseApi.updateProductImage(productId, imageUrl);
+  const next = isStaticModeEnv()
+    ? await staticApi.updateProductImage(token, productId, imageUrl)
+    : await apiRequest<StorefrontPayload>(
+        `/api/admin/products/${encodeURIComponent(productId)}/image`,
+        { method: 'PATCH', body: JSON.stringify({ imageUrl }) },
+        token
+      );
+  writeStorefrontCache(next);
+  return next;
 }
-
