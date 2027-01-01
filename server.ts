@@ -7,6 +7,7 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import { createServer as createViteServer } from 'vite';
 import {
   DEFAULT_CATEGORIES,
+  DEFAULT_EVENTS,
   DEFAULT_FAQS,
   DEFAULT_LEGAL,
   DEFAULT_PORTFOLIO,
@@ -247,7 +248,9 @@ function readPublicStore(): PublicStoreData {
           ? parsed.faqs
           : [...DEFAULT_FAQS],
         legal: { ...DEFAULT_LEGAL, ...(parsed.legal ?? {}) },
-        events: Array.isArray(parsed.events) ? parsed.events : [],
+        events: Array.isArray(parsed.events)
+          ? parsed.events
+          : DEFAULT_EVENTS.map((e) => ({ ...e })),
       };
     }
   } catch {
@@ -264,7 +267,7 @@ function readPublicStore(): PublicStoreData {
     portfolio: DEFAULT_PORTFOLIO.map((p) => ({ ...p })),
     faqs: DEFAULT_FAQS.map((f) => ({ ...f })),
     legal: { ...DEFAULT_LEGAL },
-    events: [],
+    events: DEFAULT_EVENTS.map((e) => ({ ...e })),
   };
   atomicWriteJson(PUBLIC_STORE_FILE, initial);
   return initial;
@@ -1674,7 +1677,7 @@ async function startServer(): Promise<void> {
       portfolio: DEFAULT_PORTFOLIO.map((p) => ({ ...p })),
       faqs: DEFAULT_FAQS.map((f) => ({ ...f })),
       legal: { ...DEFAULT_LEGAL },
-      events: [],
+      events: DEFAULT_EVENTS.map((e) => ({ ...e })),
     };
     writePublicStore(store);
     res.json(toPublicStorefront(store));
