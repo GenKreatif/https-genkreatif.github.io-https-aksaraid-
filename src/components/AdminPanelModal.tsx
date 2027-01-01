@@ -248,6 +248,7 @@ export function AdminPanelModal({
       setOrders([]);
       return;
     }
+    if (activeTab !== 'orders') return;
     let active = true;
     setOrdersLoading(true);
     const unsubscribe = subscribeAdminOrders(
@@ -266,7 +267,7 @@ export function AdminPanelModal({
       active = false;
       unsubscribe();
     };
-  }, [token]);
+  }, [token, activeTab]);
 
   useEffect(() => {
     if (!token || activeTab !== 'reviews') return;

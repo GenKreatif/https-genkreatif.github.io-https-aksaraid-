@@ -14,6 +14,7 @@ import type {
 } from '../types';
 import {
   firebaseApi,
+  getCachedStorefront,
   isCatalogSeededInFirestore,
   normalizeOrderCode,
   signInAdminWithGoogle,
@@ -27,6 +28,7 @@ import {
 
 export const isFirebaseEnabled = true;
 export {
+  getCachedStorefront,
   isCatalogSeededInFirestore,
   normalizeOrderCode,
   signInAdminWithGoogle,
@@ -44,8 +46,10 @@ export async function seedInitialCatalogToFirebase(
   return firebaseApi.seedInitialCatalogToFirebase(source);
 }
 
-export async function fetchStorefront(): Promise<StorefrontPayload> {
-  return firebaseApi.fetchStorefront();
+export async function fetchStorefront(options?: {
+  force?: boolean;
+}): Promise<StorefrontPayload> {
+  return firebaseApi.fetchStorefront(options);
 }
 
 export async function lookupOrderStatus(code: string): Promise<PublicOrderLookup> {

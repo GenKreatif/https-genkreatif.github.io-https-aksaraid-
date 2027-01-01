@@ -114,6 +114,7 @@ export const INITIAL_PRODUCTS: Product[] = [
     fullDescription: '',
     deliverables: [],
     artwork: 'editing',
+    imageUrl: '/assets/catalog/prod-myazxkjc-e6m9.jpg',
     highlight: 'Akademik',
     inStock: true,
     orderCount: 0,

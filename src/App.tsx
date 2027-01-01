@@ -38,6 +38,7 @@ import type {
 import {
   fetchMyOrders,
   fetchStorefront,
+  getCachedStorefront,
   recordProductOrderClick,
   signInCustomerWithGoogle,
   signOutAdminGoogle,
@@ -67,13 +68,17 @@ function readJson<T>(key: string, fallback: T): T {
 }
 
 export default function App() {
-  const [store, setStore] = useState<StorefrontPayload>({
-    settings: DEFAULT_SETTINGS,
-    categories: DEFAULT_CATEGORIES,
-    products: INITIAL_PRODUCTS,
-    portfolio: DEFAULT_PORTFOLIO,
-    faqs: DEFAULT_FAQS,
-    legal: DEFAULT_LEGAL,
+  const [store, setStore] = useState<StorefrontPayload>(() => {
+    const cached = getCachedStorefront();
+    if (cached) return cached;
+    return {
+      settings: DEFAULT_SETTINGS,
+      categories: DEFAULT_CATEGORIES,
+      products: INITIAL_PRODUCTS,
+      portfolio: DEFAULT_PORTFOLIO,
+      faqs: DEFAULT_FAQS,
+      legal: DEFAULT_LEGAL,
+    };
   });
   const [isLoadingStore, setIsLoadingStore] = useState(true);
   const [storeError, setStoreError] = useState<string | null>(null);
@@ -144,14 +149,6 @@ export default function App() {
       if (user && isAdmin) {
         setAdminToken(user.uid);
         setAdminEmail(user.email ?? null);
-        void fetchStorefront()
-          .then((data) => {
-            setStore(data);
-            setStoreError(null);
-          })
-          .catch(() => {
-            // Keep existing catalog visible on transient errors
-          });
       } else {
         setAdminToken(null);
         setAdminEmail(null);
@@ -365,11 +362,9 @@ export default function App() {
         p.id === productId ? { ...p, orderCount: (p.orderCount ?? 0) + 1 } : p
       ),
     }));
-    void recordProductOrderClick(productId)
-      .then((nextStore) => setStore(nextStore))
-      .catch(() => {
-        // Ignore transient network errors so WhatsApp navigation is never blocked
-      });
+    void recordProductOrderClick(productId).catch(() => {
+      // Ignore transient network errors so WhatsApp navigation is never blocked
+    });
   };
 
   return (
@@ -838,11 +833,21 @@ export default function App() {
           onOrderSubmitted={(order) => {
             setLastOrder(order);
             setMyOrdersCount((prev) => prev + 1);
-            void fetchStorefront()
-              .then((nextStore) => handleStoreUpdate(nextStore))
-              .catch(() => {
-                // Ignore refresh errors after successful order creation
-              });
+            const qtyMap = new Map<string, number>();
+            for (const it of order.items) {
+              if (!it.productId) continue;
+              qtyMap.set(it.productId, (qtyMap.get(it.productId) ?? 0) + it.quantity);
+            }
+            if (qtyMap.size > 0) {
+              setStore((prev) => ({
+                ...prev,
+                products: prev.products.map((p) =>
+                  qtyMap.has(p.id)
+                    ? { ...p, orderCount: (p.orderCount ?? 0) + (qtyMap.get(p.id) ?? 0) }
+                    : p
+                ),
+              }));
+            }
           }}
           onTrackOrder={(orderCode) => {
             closeProductModal();
@@ -868,11 +873,21 @@ export default function App() {
         onOrderSubmitted={(order) => {
           setLastOrder(order);
           setMyOrdersCount((prev) => prev + 1);
-          void fetchStorefront()
-            .then((nextStore) => handleStoreUpdate(nextStore))
-            .catch(() => {
-              // Ignore refresh errors after successful order creation
-            });
+          const qtyMap = new Map<string, number>();
+          for (const it of order.items) {
+            if (!it.productId) continue;
+            qtyMap.set(it.productId, (qtyMap.get(it.productId) ?? 0) + it.quantity);
+          }
+          if (qtyMap.size > 0) {
+            setStore((prev) => ({
+              ...prev,
+              products: prev.products.map((p) =>
+                qtyMap.has(p.id)
+                  ? { ...p, orderCount: (p.orderCount ?? 0) + (qtyMap.get(p.id) ?? 0) }
+                  : p
+              ),
+            }));
+          }
         }}
         onTrackOrder={(orderCode) => setTrackState({ open: true, code: orderCode })}
         onOpenMyOrders={() => setIsMyOrdersOpen(true)}

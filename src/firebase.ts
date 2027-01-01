@@ -98,15 +98,29 @@ export function extractFriendlyError(err: unknown, fallback: string): string {
     return 'Login Google belum diaktifkan di Firebase Console → Authentication → Sign-in method.';
   }
 
+  if (
+    combined.includes('quota exceeded') ||
+    combined.includes('quota limit exceeded') ||
+    combined.includes('free daily')
+  ) {
+    const upgradeUrl = `https://console.firebase.google.com/project/${firebaseConfig.projectId}/firestore/databases/${firebaseConfig.firestoreDatabaseId}/data?openUpgradeDialog=true`;
+    return `Kuota harian gratis Firebase Firestore sedang habis (reset setiap hari pukul 00:00 waktu Pasifik / sekitar 14.00–15.00 WIB). Untuk menghapus batas harian gratis, upgrade paket database di: ${upgradeUrl}`;
+  }
+
   try {
     const parsed = JSON.parse(rawMsg) as Partial<FirestoreErrorInfo>;
     if (typeof parsed.error === 'string' && parsed.error.trim()) {
-      if (parsed.error.toLowerCase().includes('permission')) {
+      const parsedLower = parsed.error.toLowerCase();
+      if (parsedLower.includes('quota')) {
+        const upgradeUrl = `https://console.firebase.google.com/project/${firebaseConfig.projectId}/firestore/databases/${firebaseConfig.firestoreDatabaseId}/data?openUpgradeDialog=true`;
+        return `Kuota harian gratis Firebase Firestore sedang habis (reset setiap hari pukul 00:00 waktu Pasifik / sekitar 14.00–15.00 WIB). Untuk menghapus batas harian gratis, upgrade paket database di: ${upgradeUrl}`;
+      }
+      if (parsedLower.includes('permission')) {
         const who = parsed.authInfo?.email || 'belum login';
         const where = parsed.path ? ` (${parsed.operationType ?? 'akses'} ${parsed.path})` : '';
         return `Akses ditolak untuk akun ${who}${where}. Pastikan login memakai email admin ${BOOTSTRAPPED_ADMIN_EMAIL}.`;
       }
-      if (parsed.error.toLowerCase().includes('offline')) {
+      if (parsedLower.includes('offline')) {
         return 'Tidak dapat terhubung ke server Firebase. Periksa koneksi internet Anda.';
       }
       return parsed.error;

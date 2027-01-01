@@ -31,8 +31,8 @@ function loadImageElement(src: string): Promise<HTMLImageElement> {
  */
 export async function processUploadedImage(
   file: File,
-  maxDimension = 1400,
-  quality = 0.84
+  maxDimension = 960,
+  quality = 0.78
 ): Promise<string> {
   if (!ALLOWED_IMAGE_TYPES.includes(file.type)) {
     throw new Error('Format gambar harus PNG, JPG, WebP, atau GIF.');
@@ -40,8 +40,8 @@ export async function processUploadedImage(
 
   const rawDataUrl = await readAsDataUrl(file);
 
-  // Preserve animated GIFs untouched and skip canvas work for small images
-  if (file.type === 'image/gif' || file.size <= 1.5 * 1024 * 1024) {
+  // Preserve animated GIFs untouched and skip canvas work for already tiny images
+  if (file.type === 'image/gif' || file.size <= 150 * 1024) {
     return rawDataUrl;
   }
 
@@ -83,7 +83,7 @@ export async function processUploadedImage(
  */
 export async function compressDataUrlForFirestore(
   input: string,
-  maxBytes = 620_000
+  maxBytes = 180_000
 ): Promise<string> {
   const trimmed = input.trim();
   if (!trimmed.startsWith('data:image/') || trimmed.length <= maxBytes) {

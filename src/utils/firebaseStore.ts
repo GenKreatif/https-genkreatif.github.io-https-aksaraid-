@@ -11,6 +11,7 @@ import {
   getDoc,
   getDocs,
   increment,
+  limit,
   onSnapshot,
   orderBy,
   query,
@@ -75,8 +76,55 @@ const ALLOWED_ARTWORKS: ArtworkVariant[] = [
 ];
 
 const STOREFRONT_DOC = doc(db, 'storefront', 'main');
+const STOREFRONT_CACHE_KEY = 'aksara_storefront_cache_v1';
+const STOREFRONT_CACHE_TTL_MS = 15 * 60 * 1000;
 
 let cachedSeedStatus: boolean | null = null;
+let memoryStorefrontCache: { savedAt: number; payload: StorefrontPayload } | null = null;
+
+function readStorefrontCache(): { savedAt: number; payload: StorefrontPayload } | null {
+  if (memoryStorefrontCache) return memoryStorefrontCache;
+  try {
+    const raw = localStorage.getItem(STOREFRONT_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { savedAt?: number; payload?: StorefrontPayload };
+    if (
+      parsed &&
+      typeof parsed.savedAt === 'number' &&
+      parsed.payload &&
+      Array.isArray(parsed.payload.products)
+    ) {
+      memoryStorefrontCache = { savedAt: parsed.savedAt, payload: parsed.payload };
+      return memoryStorefrontCache;
+    }
+  } catch {
+    // Ignore storage read errors in restricted WebViews
+  }
+  return null;
+}
+
+function writeStorefrontCache(payload: StorefrontPayload): void {
+  const entry = { savedAt: Date.now(), payload };
+  memoryStorefrontCache = entry;
+  try {
+    localStorage.setItem(STOREFRONT_CACHE_KEY, JSON.stringify(entry));
+  } catch {
+    // Ignore quota errors in browser localStorage; memory cache remains active
+  }
+}
+
+export function getCachedStorefront(): StorefrontPayload | null {
+  return readStorefrontCache()?.payload ?? null;
+}
+
+export function invalidateStorefrontCache(): void {
+  memoryStorefrontCache = null;
+  try {
+    localStorage.removeItem(STOREFRONT_CACHE_KEY);
+  } catch {
+    // Ignore storage removal errors
+  }
+}
 
 function sanitizeArtwork(raw: string | undefined): ArtworkVariant {
   if (raw && ALLOWED_ARTWORKS.includes(raw as ArtworkVariant)) {
@@ -381,7 +429,9 @@ async function readProductsAndPublicReviews(): Promise<{
 }> {
   let prodSnap;
   try {
-    prodSnap = await getDocs(query(collection(db, 'products'), orderBy('sortOrder', 'asc')));
+    prodSnap = await getDocs(
+      query(collection(db, 'products'), orderBy('sortOrder', 'asc'), limit(100))
+    );
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, 'products');
   }
@@ -389,7 +439,7 @@ async function readProductsAndPublicReviews(): Promise<{
   let reviewSnap;
   try {
     reviewSnap = await getDocs(
-      query(collection(db, 'reviews'), where('approved', '==', true))
+      query(collection(db, 'reviews'), where('approved', '==', true), limit(200))
     );
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, 'reviews');
@@ -488,7 +538,7 @@ export function subscribeMyOrders(
   onOrders: (orders: SavedOrder[]) => void,
   onError: (err: unknown) => void
 ): Unsubscribe {
-  const q = query(collection(db, 'orders'), where('buyerUid', '==', uid));
+  const q = query(collection(db, 'orders'), where('buyerUid', '==', uid), limit(100));
   return onSnapshot(
     q,
     (snap) => {
@@ -528,7 +578,7 @@ export function subscribeAdminOrders(
   onOrders: (orders: SavedOrder[]) => void,
   onError: (err: unknown) => void
 ): Unsubscribe {
-  const q = collection(db, 'orders');
+  const q = query(collection(db, 'orders'), limit(100));
   return onSnapshot(
     q,
     (snap) => {
@@ -565,55 +615,84 @@ export function subscribeAdminOrders(
 }
 
 export const firebaseApi = {
-  async fetchStorefront(): Promise<StorefrontPayload> {
-    const [config, prodRes] = await Promise.all([
-      readStorefrontDoc(),
-      readProductsAndPublicReviews(),
-    ]);
-
-    cachedSeedStatus = config.exists && prodRes.hasProducts;
-
-    if (!config.exists && !prodRes.hasProducts) {
-      return fetchStaticFallbackSeed();
+  async fetchStorefront(options?: { force?: boolean }): Promise<StorefrontPayload> {
+    const cached = readStorefrontCache();
+    if (
+      !options?.force &&
+      cached &&
+      Date.now() - cached.savedAt < STOREFRONT_CACHE_TTL_MS
+    ) {
+      return cached.payload;
     }
 
-    if (!prodRes.hasProducts) {
-      const seed = await fetchStaticFallbackSeed();
-      return {
-        settings: config.settings,
-        categories: config.categories,
-        products: seed.products,
-        portfolio: config.portfolio,
-        faqs: config.faqs,
-        legal: config.legal,
-      };
-    }
+    try {
+      const [config, prodRes] = await Promise.all([
+        readStorefrontDoc(),
+        readProductsAndPublicReviews(),
+      ]);
 
-    return {
-      settings: config.settings,
-      categories: config.categories,
-      products: prodRes.products,
-      portfolio: config.portfolio,
-      faqs: config.faqs,
-      legal: config.legal,
-    };
+      cachedSeedStatus = config.exists && prodRes.hasProducts;
+
+      let result: StorefrontPayload;
+      if (!config.exists && !prodRes.hasProducts) {
+        result = await fetchStaticFallbackSeed();
+      } else if (!prodRes.hasProducts) {
+        const seed = await fetchStaticFallbackSeed();
+        result = {
+          settings: config.settings,
+          categories: config.categories,
+          products: seed.products,
+          portfolio: config.portfolio,
+          faqs: config.faqs,
+          legal: config.legal,
+        };
+      } else {
+        result = {
+          settings: config.settings,
+          categories: config.categories,
+          products: prodRes.products,
+          portfolio: config.portfolio,
+          faqs: config.faqs,
+          legal: config.legal,
+        };
+      }
+
+      if (cachedSeedStatus) {
+        writeStorefrontCache(result);
+      }
+      return result;
+    } catch (error) {
+      // Serve last cached catalog if Firestore quota is temporarily exceeded
+      if (cached) {
+        return cached.payload;
+      }
+      throw error;
+    }
   },
 
   async seedInitialCatalogToFirebase(source?: StorefrontPayload): Promise<StorefrontPayload> {
     const base = source ?? (await fetchStaticFallbackSeed());
+    const nextProducts: Product[] = [];
     try {
       const batch = writeBatch(db);
+      const safeSettings = normalizeSettings(base.settings);
+      const safeCategories =
+        base.categories.length > 0 ? base.categories.slice(0, 50) : [...DEFAULT_CATEGORIES];
+      const safePortfolio = base.portfolio.slice(0, 50).map(sanitizePortfolioItem);
+      const safeFaqs = base.faqs.slice(0, 50).map(sanitizeFaqItem);
+      const safeLegal = normalizeLegal(base.legal);
+
       batch.set(STOREFRONT_DOC, {
-        settings: normalizeSettings(base.settings),
-        categories: base.categories.length > 0 ? base.categories.slice(0, 50) : [...DEFAULT_CATEGORIES],
-        portfolio: base.portfolio.slice(0, 50).map(sanitizePortfolioItem),
-        faqs: base.faqs.slice(0, 50).map(sanitizeFaqItem),
-        legal: normalizeLegal(base.legal),
+        settings: safeSettings,
+        categories: safeCategories,
+        portfolio: safePortfolio,
+        faqs: safeFaqs,
+        legal: safeLegal,
         updatedAt: serverTimestamp(),
       });
 
       const prodRefCol = collection(db, 'products');
-      const existingProducts = await getDocs(prodRefCol);
+      const existingProducts = await getDocs(query(prodRefCol, limit(100)));
       const existingCounts = new Map<string, number>();
       for (const s of existingProducts.docs) {
         const d = s.data() as Record<string, unknown>;
@@ -623,7 +702,7 @@ export const firebaseApi = {
       for (let i = 0; i < base.products.length; i++) {
         const p = base.products[i];
         const safeImage = p.imageUrl
-          ? await compressDataUrlForFirestore(normalizeExternalImageUrl(p.imageUrl), 850_000)
+          ? await compressDataUrlForFirestore(normalizeExternalImageUrl(p.imageUrl), 180_000)
           : undefined;
         const preservedCount = Math.max(
           existingCounts.get(p.id) ?? 0,
@@ -633,14 +712,29 @@ export const firebaseApi = {
           doc(db, 'products', p.id),
           buildProductWriteDoc(p, i, preservedCount, safeImage)
         );
+        nextProducts.push({
+          ...p,
+          ...(safeImage ? { imageUrl: safeImage } : {}),
+          orderCount: preservedCount,
+        });
       }
 
       await batch.commit();
       cachedSeedStatus = true;
+
+      const updatedStore: StorefrontPayload = {
+        settings: safeSettings,
+        categories: safeCategories,
+        products: nextProducts,
+        portfolio: safePortfolio as unknown as PortfolioItem[],
+        faqs: safeFaqs as unknown as FaqItem[],
+        legal: safeLegal,
+      };
+      writeStorefrontCache(updatedStore);
+      return updatedStore;
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, 'storefront/main');
     }
-    return firebaseApi.fetchStorefront();
   },
 
   async recordOrderClick(productId: string): Promise<StorefrontPayload> {
@@ -653,7 +747,18 @@ export const firebaseApi = {
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, `products/${productId}`);
     }
-    return firebaseApi.fetchStorefront();
+    const cached = readStorefrontCache()?.payload;
+    if (cached) {
+      const updated: StorefrontPayload = {
+        ...cached,
+        products: cached.products.map((p) =>
+          p.id === productId ? { ...p, orderCount: (p.orderCount ?? 0) + 1 } : p
+        ),
+      };
+      writeStorefrontCache(updated);
+      return updated;
+    }
+    return defaultStoreData();
   },
 
   async submitOrder(payload: {
@@ -806,7 +911,11 @@ export const firebaseApi = {
     if (!currentUser) return [];
     try {
       const snap = await getDocs(
-        query(collection(db, 'orders'), where('buyerUid', '==', currentUser.uid))
+        query(
+          collection(db, 'orders'),
+          where('buyerUid', '==', currentUser.uid),
+          limit(100)
+        )
       );
       const entries = snap.docs.map((docSnap) =>
         mapOrderDoc(docSnap.id, docSnap.data() as Record<string, unknown>)
@@ -861,7 +970,7 @@ export const firebaseApi = {
     if (payload.imageUrl && payload.imageUrl.trim()) {
       finalImage = await compressDataUrlForFirestore(
         normalizeExternalImageUrl(payload.imageUrl),
-        620_000
+        180_000
       );
     }
 
@@ -879,21 +988,28 @@ export const firebaseApi = {
       handleFirestoreError(error, OperationType.CREATE, `reviews/${reviewId}`);
     }
 
-    const store = await firebaseApi.fetchStorefront();
+    const store = await firebaseApi.fetchStorefront({ force: true });
     return { store, pendingModeration: !approved };
   },
 
   async updateStoreSettings(settings: StoreSettings): Promise<StorefrontPayload> {
     await ensureStorefrontDocExists();
+    const safeSettings = normalizeSettings(settings);
     try {
       await updateDoc(STOREFRONT_DOC, {
-        settings: normalizeSettings(settings),
+        settings: safeSettings,
         updatedAt: serverTimestamp(),
       });
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, 'storefront/main');
     }
-    return firebaseApi.fetchStorefront();
+    const cached = readStorefrontCache()?.payload;
+    if (cached) {
+      const updated = { ...cached, settings: safeSettings };
+      writeStorefrontCache(updated);
+      return updated;
+    }
+    return firebaseApi.fetchStorefront({ force: true });
   },
 
   async updateContentDocs(payload: {
@@ -901,25 +1017,37 @@ export const firebaseApi = {
     legal: LegalDocs;
   }): Promise<StorefrontPayload> {
     await ensureStorefrontDocExists();
+    const safeFaqs = payload.faqs
+      .filter((f) => f.question.trim() && f.answer.trim())
+      .slice(0, 50)
+      .map(sanitizeFaqItem);
+    const safeLegal = normalizeLegal(payload.legal);
     try {
       await updateDoc(STOREFRONT_DOC, {
-        faqs: payload.faqs
-          .filter((f) => f.question.trim() && f.answer.trim())
-          .slice(0, 50)
-          .map(sanitizeFaqItem),
-        legal: normalizeLegal(payload.legal),
+        faqs: safeFaqs,
+        legal: safeLegal,
         updatedAt: serverTimestamp(),
       });
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, 'storefront/main');
     }
-    return firebaseApi.fetchStorefront();
+    const cached = readStorefrontCache()?.payload;
+    if (cached) {
+      const updated = {
+        ...cached,
+        faqs: safeFaqs as unknown as FaqItem[],
+        legal: safeLegal,
+      };
+      writeStorefrontCache(updated);
+      return updated;
+    }
+    return firebaseApi.fetchStorefront({ force: true });
   },
 
   async createPortfolioItem(item: Omit<PortfolioItem, 'id'>): Promise<StorefrontPayload> {
     const current = await ensureStorefrontDocExists();
     const safeImage = item.imageUrl
-      ? await compressDataUrlForFirestore(normalizeExternalImageUrl(item.imageUrl), 400_000)
+      ? await compressDataUrlForFirestore(normalizeExternalImageUrl(item.imageUrl), 140_000)
       : undefined;
     const created: PortfolioItem = {
       ...item,
@@ -935,20 +1063,33 @@ export const firebaseApi = {
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, 'storefront/main');
     }
-    return firebaseApi.fetchStorefront();
+    const cached = readStorefrontCache()?.payload;
+    if (cached) {
+      const updated = { ...cached, portfolio: nextList as unknown as PortfolioItem[] };
+      writeStorefrontCache(updated);
+      return updated;
+    }
+    return firebaseApi.fetchStorefront({ force: true });
   },
 
   async deletePortfolioItem(id: string): Promise<StorefrontPayload> {
     const current = await ensureStorefrontDocExists();
+    const nextList = current.portfolio.filter((item) => item.id !== id).map(sanitizePortfolioItem);
     try {
       await updateDoc(STOREFRONT_DOC, {
-        portfolio: current.portfolio.filter((item) => item.id !== id).map(sanitizePortfolioItem),
+        portfolio: nextList,
         updatedAt: serverTimestamp(),
       });
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, 'storefront/main');
     }
-    return firebaseApi.fetchStorefront();
+    const cached = readStorefrontCache()?.payload;
+    if (cached) {
+      const updated = { ...cached, portfolio: nextList as unknown as PortfolioItem[] };
+      writeStorefrontCache(updated);
+      return updated;
+    }
+    return firebaseApi.fetchStorefront({ force: true });
   },
 
   async createCategory(name: string): Promise<StorefrontPayload> {
@@ -958,15 +1099,22 @@ export const firebaseApi = {
     if (current.categories.some((c) => c.toLowerCase() === clean.toLowerCase())) {
       throw new Error('Kategori tersebut sudah ada.');
     }
+    const nextCats = [...current.categories, clean].slice(0, 50);
     try {
       await updateDoc(STOREFRONT_DOC, {
-        categories: [...current.categories, clean].slice(0, 50),
+        categories: nextCats,
         updatedAt: serverTimestamp(),
       });
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, 'storefront/main');
     }
-    return firebaseApi.fetchStorefront();
+    const cached = readStorefrontCache()?.payload;
+    if (cached) {
+      const updated = { ...cached, categories: nextCats };
+      writeStorefrontCache(updated);
+      return updated;
+    }
+    return firebaseApi.fetchStorefront({ force: true });
   },
 
   async deleteCategory(name: string): Promise<StorefrontPayload> {
@@ -983,16 +1131,22 @@ export const firebaseApi = {
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, 'storefront/main');
     }
-    return firebaseApi.fetchStorefront();
+    const cached = readStorefrontCache()?.payload;
+    if (cached) {
+      const updated = { ...cached, categories: remaining };
+      writeStorefrontCache(updated);
+      return updated;
+    }
+    return firebaseApi.fetchStorefront({ force: true });
   },
 
   async createProduct(product: Omit<Product, 'id'>): Promise<StorefrontPayload> {
     const safeImage = product.imageUrl
-      ? await compressDataUrlForFirestore(normalizeExternalImageUrl(product.imageUrl), 850_000)
+      ? await compressDataUrlForFirestore(normalizeExternalImageUrl(product.imageUrl), 180_000)
       : undefined;
     const id = makeSlugId('prod');
     try {
-      const existingSnap = await getDocs(collection(db, 'products'));
+      const existingSnap = await getDocs(query(collection(db, 'products'), limit(100)));
       const minSort = existingSnap.docs.reduce((min, d) => {
         const val = Number((d.data() as Record<string, unknown>).sortOrder);
         return Number.isFinite(val) ? Math.min(min, val) : min;
@@ -1005,13 +1159,26 @@ export const firebaseApi = {
     } catch (error) {
       handleFirestoreError(error, OperationType.CREATE, `products/${id}`);
     }
-    return firebaseApi.fetchStorefront();
+    const cached = readStorefrontCache()?.payload;
+    if (cached) {
+      const created: Product = {
+        ...product,
+        id,
+        ...(safeImage ? { imageUrl: safeImage } : {}),
+        orderCount: 0,
+        reviews: [],
+      };
+      const updated = { ...cached, products: [created, ...cached.products] };
+      writeStorefrontCache(updated);
+      return updated;
+    }
+    return firebaseApi.fetchStorefront({ force: true });
   },
 
   async updateProduct(id: string, product: Omit<Product, 'id'>): Promise<StorefrontPayload> {
     const ref = doc(db, 'products', id);
     const safeImage = product.imageUrl
-      ? await compressDataUrlForFirestore(normalizeExternalImageUrl(product.imageUrl), 850_000)
+      ? await compressDataUrlForFirestore(normalizeExternalImageUrl(product.imageUrl), 180_000)
       : undefined;
     try {
       const snap = await getDoc(ref);
@@ -1022,13 +1189,31 @@ export const firebaseApi = {
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, `products/${id}`);
     }
-    return firebaseApi.fetchStorefront();
+    const cached = readStorefrontCache()?.payload;
+    if (cached) {
+      const updated = {
+        ...cached,
+        products: cached.products.map((p) =>
+          p.id === id
+            ? {
+                ...p,
+                ...product,
+                id,
+                ...(safeImage ? { imageUrl: safeImage } : { imageUrl: undefined }),
+              }
+            : p
+        ),
+      };
+      writeStorefrontCache(updated);
+      return updated;
+    }
+    return firebaseApi.fetchStorefront({ force: true });
   },
 
   async updateProductImage(productId: string, imageUrl: string): Promise<StorefrontPayload> {
     const ref = doc(db, 'products', productId);
     const clean = imageUrl.trim()
-      ? await compressDataUrlForFirestore(normalizeExternalImageUrl(imageUrl), 850_000)
+      ? await compressDataUrlForFirestore(normalizeExternalImageUrl(imageUrl), 180_000)
       : '';
     try {
       const snap = await getDoc(ref);
@@ -1062,7 +1247,20 @@ export const firebaseApi = {
       }
       handleFirestoreError(error, OperationType.UPDATE, `products/${productId}`);
     }
-    return firebaseApi.fetchStorefront();
+    const cached = readStorefrontCache()?.payload;
+    if (cached) {
+      const updated = {
+        ...cached,
+        products: cached.products.map((p) =>
+          p.id === productId
+            ? { ...p, ...(clean ? { imageUrl: clean } : { imageUrl: undefined }) }
+            : p
+        ),
+      };
+      writeStorefrontCache(updated);
+      return updated;
+    }
+    return firebaseApi.fetchStorefront({ force: true });
   },
 
   async deleteProduct(id: string): Promise<StorefrontPayload> {
@@ -1071,7 +1269,13 @@ export const firebaseApi = {
     } catch (error) {
       handleFirestoreError(error, OperationType.DELETE, `products/${id}`);
     }
-    return firebaseApi.fetchStorefront();
+    const cached = readStorefrontCache()?.payload;
+    if (cached) {
+      const updated = { ...cached, products: cached.products.filter((p) => p.id !== id) };
+      writeStorefrontCache(updated);
+      return updated;
+    }
+    return firebaseApi.fetchStorefront({ force: true });
   },
 
   async resetCatalog(): Promise<StorefrontPayload> {
@@ -1082,7 +1286,7 @@ export const firebaseApi = {
   async fetchAdminOrders(): Promise<{ orders: SavedOrder[] }> {
     try {
       const snap = await getDocs(
-        query(collection(db, 'orders'), orderBy('createdAt', 'desc'))
+        query(collection(db, 'orders'), orderBy('createdAt', 'desc'), limit(100))
       );
       const orders: SavedOrder[] = snap.docs.map((docSnap) => {
         const d = docSnap.data() as Record<string, unknown>;
@@ -1167,8 +1371,8 @@ export const firebaseApi = {
     let confirmedCount = 0;
     try {
       const [ordersSnap, lookupsSnap] = await Promise.all([
-        getDocs(collection(db, 'orders')),
-        getDocs(collection(db, 'orderLookups')),
+        getDocs(query(collection(db, 'orders'), limit(200))),
+        getDocs(query(collection(db, 'orderLookups'), limit(200))),
       ]);
       const existingLookups = new Set(lookupsSnap.docs.map((d) => d.id));
       const queuedDocs = ordersSnap.docs.filter((docSnap) => {
@@ -1222,20 +1426,27 @@ export const firebaseApi = {
   },
 
   async fetchAdminReviews(): Promise<{ reviews: AdminReviewEntry[] }> {
-    let prodSnap;
+    const cachedProducts = readStorefrontCache()?.payload.products;
     let revSnap;
+    const nameMap = new Map<string, string>();
     try {
-      [prodSnap, revSnap] = await Promise.all([
-        getDocs(collection(db, 'products')),
-        getDocs(collection(db, 'reviews')),
-      ]);
+      if (cachedProducts && cachedProducts.length > 0) {
+        for (const p of cachedProducts) {
+          nameMap.set(p.id, p.name);
+        }
+        revSnap = await getDocs(query(collection(db, 'reviews'), limit(200)));
+      } else {
+        const [prodSnap, rSnap] = await Promise.all([
+          getDocs(query(collection(db, 'products'), limit(100))),
+          getDocs(query(collection(db, 'reviews'), limit(200))),
+        ]);
+        revSnap = rSnap;
+        for (const p of prodSnap.docs) {
+          nameMap.set(p.id, String((p.data() as Record<string, unknown>).name || p.id));
+        }
+      }
     } catch (error) {
       handleFirestoreError(error, OperationType.LIST, 'reviews');
-    }
-
-    const nameMap = new Map<string, string>();
-    for (const p of prodSnap.docs) {
-      nameMap.set(p.id, String((p.data() as Record<string, unknown>).name || p.id));
     }
 
     const entries: { ms: number; item: AdminReviewEntry }[] = revSnap.docs.map((docSnap) => {
@@ -1274,7 +1485,7 @@ export const firebaseApi = {
     }
     const [reviewsRes, store] = await Promise.all([
       firebaseApi.fetchAdminReviews(),
-      firebaseApi.fetchStorefront(),
+      firebaseApi.fetchStorefront({ force: true }),
     ]);
     return { reviews: reviewsRes.reviews, store };
   },
@@ -1290,7 +1501,7 @@ export const firebaseApi = {
     }
     const [reviewsRes, store] = await Promise.all([
       firebaseApi.fetchAdminReviews(),
-      firebaseApi.fetchStorefront(),
+      firebaseApi.fetchStorefront({ force: true }),
     ]);
     return { reviews: reviewsRes.reviews, store };
   },
