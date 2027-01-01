@@ -1,5 +1,6 @@
 import {
   DEFAULT_CATEGORIES,
+  DEFAULT_EVENTS,
   DEFAULT_FAQS,
   DEFAULT_LEGAL,
   DEFAULT_PORTFOLIO,
@@ -23,6 +24,7 @@ import type {
   StoreSettings,
 } from '../types';
 import { idbGet, idbSet, requestPersistentStorage } from './indexedDb';
+import { computeOrderTotals, sanitizeStoreDiscount } from './discount';
 import {
   buildWhatsAppOrderMessage,
   buildWhatsAppUrl,
@@ -31,6 +33,7 @@ import {
 
 const KEYS = {
   store: 'aksara_static_store_v2',
+  seedSig: 'aksara_static_seed_sig_v1',
   orders: 'aksara_static_orders_v1',
   adminHash: 'aksara_static_admin_hash_v1',
 };
@@ -42,6 +45,36 @@ let cachedOrders: SavedOrder[] | null = null;
 let cachedAdminHash: string | null = null;
 let hydratedFromStorage = false;
 let hydratePromise: Promise<void> | null = null;
+let checkedRemoteSeedThisLoad = false;
+
+function computeSimpleSignature(text: string): string {
+  let hash = 5381;
+  for (let i = 0; i < text.length; i += 1) {
+    hash = ((hash << 5) + hash + text.charCodeAt(i)) | 0;
+  }
+  return `${text.length}:${(hash >>> 0).toString(16)}`;
+}
+
+async function readSavedSeedSig(): Promise<string | null> {
+  const idbSig = await idbGet<string>(KEYS.seedSig);
+  if (typeof idbSig === 'string' && idbSig) return idbSig;
+  try {
+    return localStorage.getItem(KEYS.seedSig);
+  } catch {
+    return null;
+  }
+}
+
+async function writeSavedSeedSig(sig: string): Promise<void> {
+  const ok = await idbSet(KEYS.seedSig, sig);
+  if (!ok) {
+    try {
+      localStorage.setItem(KEYS.seedSig, sig);
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
+}
 
 export function isStaticModeEnv(): boolean {
   return import.meta.env.VITE_STATIC_MODE === 'true';
@@ -59,7 +92,7 @@ function defaultStoreData(): StorefrontPayload {
     portfolio: DEFAULT_PORTFOLIO.map((i) => ({ ...i })),
     faqs: DEFAULT_FAQS.map((f) => ({ ...f })),
     legal: { ...DEFAULT_LEGAL },
-    events: [],
+    events: DEFAULT_EVENTS.map((e) => ({ ...e })),
   };
 }
 
@@ -75,7 +108,7 @@ function mergeWithDefaults(parsed: Partial<StorefrontPayload>): StorefrontPayloa
     portfolio: Array.isArray(parsed.portfolio) ? parsed.portfolio : base.portfolio,
     faqs: Array.isArray(parsed.faqs) ? parsed.faqs : base.faqs,
     legal: { ...base.legal, ...(parsed.legal ?? {}) },
-    events: Array.isArray(parsed.events) ? parsed.events : [],
+    events: Array.isArray(parsed.events) ? parsed.events : base.events,
   };
 }
 
@@ -237,22 +270,40 @@ function collectAdminReviews(store: StorefrontPayload): AdminReviewEntry[] {
 export const staticApi = {
   async fetchStorefront(): Promise<StorefrontPayload> {
     await ensureHydrated();
+
+    // Check newly deployed store.json once per page load so uploading a new ZIP
+    // to GitHub Pages immediately updates visitors even if older data was cached.
+    if (!checkedRemoteSeedThisLoad) {
+      checkedRemoteSeedThisLoad = true;
+      try {
+        const res = await fetch(`${import.meta.env.BASE_URL}store.json`, {
+          cache: 'no-store',
+        });
+        const contentType = res.headers.get('content-type') || '';
+        if (res.ok && contentType.includes('application/json')) {
+          const rawText = await res.text();
+          const remoteSig = computeSimpleSignature(rawText);
+          const savedSig = await readSavedSeedSig();
+          const remote = JSON.parse(rawText) as Partial<StorefrontPayload>;
+          const mergedRemote = mergeWithDefaults(remote);
+          loadedRemoteSeed = mergedRemote;
+
+          if (!cachedStore || savedSig !== remoteSig) {
+            await persistStore(mergedRemote);
+            await writeSavedSeedSig(remoteSig);
+            return toPublicStorefront(mergedRemote);
+          }
+        }
+      } catch {
+        // Fall back to cached or bundled defaults below
+      }
+    }
+
     if (cachedStore) {
       return toPublicStorefront(cachedStore);
     }
-
-    try {
-      const res = await fetch(`${import.meta.env.BASE_URL}store.json`, {
-        cache: 'no-store',
-      });
-      const contentType = res.headers.get('content-type') || '';
-      if (res.ok && contentType.includes('application/json')) {
-        const remote = (await res.json()) as Partial<StorefrontPayload>;
-        loadedRemoteSeed = mergeWithDefaults(remote);
-        return toPublicStorefront(loadedRemoteSeed);
-      }
-    } catch {
-      // Fall back to bundled defaults
+    if (loadedRemoteSeed) {
+      return toPublicStorefront(loadedRemoteSeed);
     }
 
     return toPublicStorefront(defaultStoreData());
@@ -302,8 +353,6 @@ export const staticApi = {
     }
 
     const cartItems: CartItem[] = [];
-    const savedItems: SavedOrder['items'] = [];
-    let total = 0;
 
     for (const reqItem of payload.items) {
       const product = store.products.find((p) => p.id === reqItem.productId);
@@ -314,18 +363,19 @@ export const staticApi = {
         throw new Error(`Paket "${product.name}" sedang habis.`);
       }
       const qty = Math.max(1, Math.round(Number(reqItem.quantity) || 1));
-      const subtotal = product.price * qty;
-      total += subtotal;
       cartItems.push({ product, quantity: qty, note: reqItem.note.trim() });
-      savedItems.push({
-        productId: product.id,
-        name: product.name,
-        quantity: qty,
-        unitPrice: product.price,
-        subtotal,
-        note: reqItem.note.trim() || undefined,
-      });
     }
+
+    const priced = computeOrderTotals(cartItems, store.settings.discount);
+    const savedItems: SavedOrder['items'] = priced.lines.map((line) => ({
+      productId: line.product.id,
+      name: line.product.name,
+      quantity: line.quantity,
+      unitPrice: line.finalUnit,
+      ...(line.finalUnit < line.originalUnit ? { originalUnitPrice: line.originalUnit } : {}),
+      subtotal: line.finalSubtotal,
+      note: line.note || undefined,
+    }));
 
     const orderCode = generateOrderCode();
     const message = buildWhatsAppOrderMessage({
@@ -344,7 +394,14 @@ export const staticApi = {
       code: orderCode,
       createdAt: new Date().toISOString(),
       items: savedItems,
-      total,
+      ...(priced.discountAmount > 0
+        ? {
+            subtotal: priced.subtotal,
+            discountLabel: priced.discountLabel || 'Promo',
+            discountAmount: priced.discountAmount,
+          }
+        : {}),
+      total: priced.total,
       customerName: payload.customerName.trim(),
       customerPhone: payload.customerPhone.trim() || undefined,
       deadline: payload.deadline.trim() || undefined,
@@ -424,7 +481,16 @@ export const staticApi = {
     await ensureHydrated();
     assertAuth(token);
     const store = getEffectiveStore();
-    const next: StorefrontPayload = { ...store, settings: { ...store.settings, ...settings } };
+    const next: StorefrontPayload = {
+      ...store,
+      settings: {
+        ...store.settings,
+        ...settings,
+        discount: sanitizeStoreDiscount(
+          settings.discount !== undefined ? settings.discount : store.settings.discount
+        ),
+      },
+    };
     await persistStore(next);
     return toPublicStorefront(next);
   },

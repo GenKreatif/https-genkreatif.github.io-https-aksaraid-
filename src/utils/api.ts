@@ -90,11 +90,19 @@ export async function fetchStorefront(): Promise<StorefrontPayload> {
     writeStorefrontCache(data);
     return data;
   }
-  const data = await apiRequest<StorefrontPayload>('/api/storefront', {
-    cache: 'no-store',
-  });
-  writeStorefrontCache(data);
-  return data;
+  try {
+    const data = await apiRequest<StorefrontPayload>('/api/storefront', {
+      cache: 'no-store',
+    });
+    writeStorefrontCache(data);
+    return data;
+  } catch {
+    // Graceful fallback when hosted on a static platform (e.g., GitHub Pages)
+    // without an Express server or VITE_STATIC_MODE=true configured.
+    const data = await staticApi.fetchStorefront();
+    writeStorefrontCache(data);
+    return data;
+  }
 }
 
 export async function lookupOrderStatus(code: string): Promise<PublicOrderLookup> {

@@ -19,6 +19,7 @@ import type {
 } from '../types';
 import { extractFriendlyError } from '../utils/errors';
 import { submitServerOrder } from '../utils/api';
+import { computeOrderTotals } from '../utils/discount';
 import {
   buildWhatsAppOrderMessage,
   buildWhatsAppUrl,
@@ -72,10 +73,11 @@ export function CartDrawer({
   const [nameError, setNameError] = useState('');
   const [syncError, setSyncError] = useState('');
 
-  const total = useMemo(
-    () => items.reduce((sum, item) => sum + item.product.price * item.quantity, 0),
-    [items]
+  const pricing = useMemo(
+    () => computeOrderTotals(items, settings.discount),
+    [items, settings.discount]
   );
+  const total = pricing.total;
 
   const message = useMemo(
     () =>
@@ -249,6 +251,25 @@ export function CartDrawer({
                     </li>
                   ))}
                 </ul>
+                {(activeReceipt.discountAmount ?? 0) > 0 && (
+                  <div className="mt-3 space-y-1 border-b border-[#E2E8F0] pb-2.5 text-xs">
+                    <div className="flex items-center justify-between text-[#52607A]">
+                      <span>Subtotal Normal</span>
+                      <span className="tabular-nums">
+                        {formatRupiah(
+                          activeReceipt.subtotal ??
+                            activeReceipt.total + (activeReceipt.discountAmount ?? 0)
+                        )}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between font-medium text-[#B91C1C]">
+                      <span>Diskon ({activeReceipt.discountLabel || 'Promo'})</span>
+                      <span className="tabular-nums">
+                        -{formatRupiah(activeReceipt.discountAmount ?? 0)}
+                      </span>
+                    </div>
+                  </div>
+                )}
                 <div className="mt-3 flex items-center justify-between text-sm font-bold text-[#0B1B33]">
                   <span>Total ({activeReceipt.paymentMethod})</span>
                   <span className="tabular-nums">{formatRupiah(activeReceipt.total)}</span>
@@ -334,56 +355,81 @@ export function CartDrawer({
             <div className="space-y-6">
               {/* Itemized List */}
               <ul className="divide-y divide-[#E2E8F0]">
-                {items.map((item) => (
-                  <li key={item.product.id} className="flex items-start justify-between gap-4 py-4 first:pt-0">
-                    <div className="min-w-0 flex-1">
-                      <h3 className="font-display text-sm font-semibold text-[#0B1B33]">
-                        {item.product.name}
-                      </h3>
-                      <p className="mt-0.5 text-xs text-[#52607A] tabular-nums">
-                        {formatRupiah(item.product.price)} / {item.product.unit}
-                      </p>
-                      {item.note && (
-                        <p className="mt-1 text-xs text-[#4E5E77]">Catatan: {item.note}</p>
-                      )}
-                      <div className="mt-2.5 flex items-center gap-3">
-                        <div className="inline-flex items-center rounded-lg border border-[#CBD5E1] p-0.5">
+                {pricing.lines.map((line) => {
+                  const item = line;
+                  return (
+                    <li key={item.product.id} className="flex items-start justify-between gap-4 py-4 first:pt-0">
+                      <div className="min-w-0 flex-1">
+                        <h3 className="font-display text-sm font-semibold text-[#0B1B33]">
+                          {item.product.name}
+                        </h3>
+                        <p className="mt-0.5 text-xs text-[#52607A] tabular-nums">
+                          {item.finalUnit < item.originalUnit ? (
+                            <>
+                              <span className="line-through mr-1.5 text-[#94A3B8]">
+                                {formatRupiah(item.originalUnit)}
+                              </span>
+                              <span className="font-semibold text-[#0B1B33]">
+                                {formatRupiah(item.finalUnit)}
+                              </span>
+                              <span className="ml-1.5 font-semibold text-[#B91C1C]">
+                                -{item.discountPercent}%
+                              </span>
+                            </>
+                          ) : (
+                            formatRupiah(item.finalUnit)
+                          )}{' '}
+                          / {item.product.unit}
+                        </p>
+                        {item.note && (
+                          <p className="mt-1 text-xs text-[#4E5E77]">Catatan: {item.note}</p>
+                        )}
+                        <div className="mt-2.5 flex items-center gap-3">
+                          <div className="inline-flex items-center rounded-lg border border-[#CBD5E1] p-0.5">
+                            <button
+                              type="button"
+                              onClick={() => onUpdateQty(item.product.id, -1)}
+                              aria-label={`Kurangi ${item.product.name}`}
+                              className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[#0B1B33] hover:bg-[#F1F5F9] cursor-pointer"
+                            >
+                              <Minus className="h-3.5 w-3.5" />
+                            </button>
+                            <span className="w-7 text-center text-xs font-semibold tabular-nums">
+                              {item.quantity}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => onUpdateQty(item.product.id, 1)}
+                              aria-label={`Tambah ${item.product.name}`}
+                              className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[#0B1B33] hover:bg-[#F1F5F9] cursor-pointer"
+                            >
+                              <Plus className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
                           <button
                             type="button"
-                            onClick={() => onUpdateQty(item.product.id, -1)}
-                            aria-label={`Kurangi ${item.product.name}`}
-                            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[#0B1B33] hover:bg-[#F1F5F9] cursor-pointer"
+                            onClick={() => onRemoveItem(item.product.id)}
+                            aria-label={`Hapus ${item.product.name}`}
+                            className="inline-flex items-center gap-1 text-xs text-[#991B1B] hover:underline cursor-pointer"
                           >
-                            <Minus className="h-3.5 w-3.5" />
-                          </button>
-                          <span className="w-7 text-center text-xs font-semibold tabular-nums">
-                            {item.quantity}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => onUpdateQty(item.product.id, 1)}
-                            aria-label={`Tambah ${item.product.name}`}
-                            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[#0B1B33] hover:bg-[#F1F5F9] cursor-pointer"
-                          >
-                            <Plus className="h-3.5 w-3.5" />
+                            <Trash2 className="h-3.5 w-3.5" />
+                            <span>Hapus</span>
                           </button>
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => onRemoveItem(item.product.id)}
-                          aria-label={`Hapus ${item.product.name}`}
-                          className="inline-flex items-center gap-1 text-xs text-[#991B1B] hover:underline cursor-pointer"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                          <span>Hapus</span>
-                        </button>
                       </div>
-                    </div>
-                    <p className="font-display text-sm font-bold tabular-nums text-[#0B1B33]">
-                      {formatRupiah(item.product.price * item.quantity)}
-                    </p>
-                  </li>
-                ))}
+                      <div className="text-right">
+                        {item.finalSubtotal < item.originalSubtotal && (
+                          <p className="text-[11px] tabular-nums text-[#94A3B8] line-through">
+                            {formatRupiah(item.originalSubtotal)}
+                          </p>
+                        )}
+                        <p className="font-display text-sm font-bold tabular-nums text-[#0B1B33]">
+                          {formatRupiah(item.finalSubtotal)}
+                        </p>
+                      </div>
+                    </li>
+                  );
+                })}
               </ul>
 
               {/* Customer Details */}
@@ -515,6 +561,18 @@ export function CartDrawer({
           <div className="border-t border-[#E2E8F0] bg-white px-6 py-4 space-y-2.5">
             {syncError && (
               <p className="text-xs font-medium text-[#B91C1C]">{syncError}</p>
+            )}
+            {pricing.discountAmount > 0 && (
+              <div className="space-y-1 text-xs">
+                <div className="flex items-center justify-between text-[#52607A]">
+                  <span>Subtotal Normal</span>
+                  <span className="tabular-nums">{formatRupiah(pricing.subtotal)}</span>
+                </div>
+                <div className="flex items-center justify-between font-medium text-[#B91C1C]">
+                  <span>Diskon ({pricing.discountLabel || 'Promo'})</span>
+                  <span className="tabular-nums">-{formatRupiah(pricing.discountAmount)}</span>
+                </div>
+              </div>
             )}
             <div className="flex items-baseline justify-between">
               <span className="text-sm font-medium text-[#52607A]">Total Estimasi</span>

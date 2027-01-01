@@ -15,6 +15,7 @@ import {
 import type { Product, SavedOrder, StorefrontPayload, StoreSettings } from '../types';
 import { extractFriendlyError } from '../utils/errors';
 import { submitProductReview, submitServerOrder } from '../utils/api';
+import { computeOrderTotals } from '../utils/discount';
 import { processUploadedImage } from '../utils/imageUpload';
 import { resolveImageUrl } from '../utils/imageUrl';
 import {
@@ -99,7 +100,15 @@ export function QuickOrderModal({
   );
 
   const waUrl = buildWhatsAppUrl(settings.whatsappNumber, message);
-  const total = product.price * quantity;
+  const pricing = useMemo(
+    () =>
+      computeOrderTotals(
+        [{ product, quantity, note }],
+        settings.discount
+      ),
+    [product, quantity, note, settings.discount]
+  );
+  const total = pricing.total;
 
   const handleInstantOrder = async () => {
     setOrderError('');
@@ -342,6 +351,17 @@ export function QuickOrderModal({
                 <div className="flex items-center justify-between border-b border-[#E2E8F0] pb-4">
                   <div>
                     <p className="text-xs text-[#52607A]">Total Estimasi</p>
+                    {pricing.discountAmount > 0 && (
+                      <div className="flex flex-wrap items-center gap-2 text-xs tabular-nums">
+                        <span className="text-[#64748B] line-through">
+                          {formatRupiah(pricing.subtotal)}
+                        </span>
+                        <span className="font-semibold text-[#B91C1C]">
+                          Hemat {formatRupiah(pricing.discountAmount)}
+                          {pricing.discountLabel ? ` (${pricing.discountLabel})` : ''}
+                        </span>
+                      </div>
+                    )}
                     <p className="font-display text-2xl font-bold tabular-nums text-[#0B1B33]">
                       {formatRupiah(total)}
                     </p>

@@ -9,11 +9,11 @@ import {
   Search,
   Settings,
   ShieldCheck,
+  Tag,
   X,
 } from 'lucide-react';
 import { AdminPanelModal } from './components/AdminPanelModal';
 import { CartDrawer } from './components/CartDrawer';
-import { EventShowcase } from './components/EventShowcase';
 import { HeaderBar } from './components/HeaderBar';
 import { HeroSection } from './components/HeroSection';
 import { LegalModal, type LegalTab } from './components/LegalModal';
@@ -24,6 +24,7 @@ import { ProductCard } from './components/ProductCard';
 import { QuickOrderModal } from './components/QuickOrderModal';
 import {
   DEFAULT_CATEGORIES,
+  DEFAULT_EVENTS,
   DEFAULT_FAQS,
   DEFAULT_LEGAL,
   DEFAULT_PORTFOLIO,
@@ -47,6 +48,7 @@ import {
   buildConsultationMessage,
   buildWhatsAppUrl,
   formatDisplayPhone,
+  formatRupiah,
 } from './utils/whatsapp';
 
 const STORAGE_KEYS = {
@@ -75,7 +77,7 @@ export default function App() {
       portfolio: DEFAULT_PORTFOLIO,
       faqs: DEFAULT_FAQS,
       legal: DEFAULT_LEGAL,
-      events: [],
+      events: DEFAULT_EVENTS,
     };
   });
   const [isLoadingStore, setIsLoadingStore] = useState(true);
@@ -363,12 +365,10 @@ export default function App() {
       />
 
       <main>
-        {/* Active event / announcement banner or video at the very top */}
-        <EventShowcase events={store.events ?? []} />
-
-        {/* Full unobstructed banner showcase & primary WA CTA */}
+        {/* Unified auto-sliding banner showcase (AKSARA.ID ↔ Event Promo) & primary WA CTA */}
         <HeroSection
           settings={store.settings}
+          events={store.events ?? []}
           onOpenMyOrders={() => setIsMyOrdersOpen(true)}
           onOpenSettings={() => setIsAdminOpen(true)}
         />
@@ -456,6 +456,23 @@ export default function App() {
             </p>
           </div>
 
+          {store.settings.discount?.enabled && store.settings.discount.value > 0 && (
+            <div className="mt-5 flex flex-wrap items-center gap-2 border-l-4 border-[#B91C1C] bg-[#FEF2F2] px-4 py-2.5 text-sm text-[#7F1D1D]">
+              <Tag className="h-4 w-4 shrink-0 text-[#B91C1C]" aria-hidden="true" />
+              <span className="font-semibold">
+                {store.settings.discount.label || 'Promo Spesial'}:
+              </span>
+              <span className="font-bold tabular-nums">
+                {store.settings.discount.type === 'percent'
+                  ? `Diskon ${store.settings.discount.value}%`
+                  : `Potongan ${formatRupiah(store.settings.discount.value)}`}
+              </span>
+              {store.settings.discount.note && (
+                <span className="text-[#991B1B]">· {store.settings.discount.note}</span>
+              )}
+            </div>
+          )}
+
           {/* Product Grid */}
           {filteredProducts.length > 0 ? (
             <div className="mt-8 grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-3 lg:gap-7">
@@ -463,6 +480,7 @@ export default function App() {
                 <ProductCard
                   key={product.id}
                   product={product}
+                  storeDiscount={store.settings.discount}
                   onAddToCart={(p) => handleAddToCart(p, 1, '')}
                   onQuickOrder={(p, tab = 'order') => openProductModal(p, tab)}
                 />
@@ -599,8 +617,8 @@ export default function App() {
           </div>
         </section>
 
-        {/* Official Portfolio & FAQ Sections */}
-        <OfficialSections portfolio={store.portfolio} faqs={store.faqs} />
+        {/* Official FAQ Section */}
+        <OfficialSections faqs={store.faqs} />
       </main>
 
       {/* Official Footer echoing user's banner image softly */}
@@ -675,11 +693,6 @@ export default function App() {
                   >
                     Lacak Status Pesanan
                   </button>
-                </li>
-                <li>
-                  <a href="#portofolio" className="hover:text-white">
-                    Portofolio Karya
-                  </a>
                 </li>
                 <li>
                   <a href="#faq" className="hover:text-white">

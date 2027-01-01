@@ -39,8 +39,17 @@ export interface Product {
   imageUrl?: string;
   highlight?: string;
   inStock: boolean;
+  discountPercent?: number;
   orderCount?: number;
   reviews?: ProductReview[];
+}
+
+export interface StoreDiscount {
+  enabled: boolean;
+  label: string;
+  type: 'percent' | 'fixed';
+  value: number;
+  note?: string;
 }
 
 export interface PortfolioItem {
@@ -114,6 +123,7 @@ export interface StoreSettings {
   instagram: string;
   tiktok: string;
   requireReviewApproval: boolean;
+  discount?: StoreDiscount;
 }
 
 export interface SavedOrder {
@@ -124,9 +134,13 @@ export interface SavedOrder {
     name: string;
     quantity: number;
     unitPrice: number;
+    originalUnitPrice?: number;
     subtotal: number;
     note?: string;
   }[];
+  subtotal?: number;
+  discountLabel?: string;
+  discountAmount?: number;
   total: number;
   customerName: string;
   customerPhone?: string;
@@ -147,6 +161,9 @@ export interface PublicOrderLookup {
   customerDisplay: string;
   paymentMethod: PaymentMethod;
   deadline: string;
+  subtotal?: number;
+  discountLabel?: string;
+  discountAmount?: number;
   total: number;
   items: {
     name: string;

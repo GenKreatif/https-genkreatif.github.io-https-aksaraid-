@@ -1,17 +1,25 @@
 import { MessageCircle, Plus } from 'lucide-react';
-import type { Product } from '../types';
+import type { Product, StoreDiscount } from '../types';
+import { getProductPricing } from '../utils/discount';
 import { formatRupiah } from '../utils/whatsapp';
 import { ProductArtwork } from './ProductArtwork';
 import { computeRatingStats, StarRatingDisplay } from './StarRating';
 
 interface ProductCardProps {
   product: Product;
+  storeDiscount?: StoreDiscount;
   onAddToCart: (product: Product) => void;
   onQuickOrder: (product: Product, initialTab?: 'order' | 'reviews') => void;
 }
 
-export function ProductCard({ product, onAddToCart, onQuickOrder }: ProductCardProps) {
+export function ProductCard({
+  product,
+  storeDiscount,
+  onAddToCart,
+  onQuickOrder,
+}: ProductCardProps) {
   const { average, count } = computeRatingStats(product.reviews);
+  const pricing = getProductPricing(product, storeDiscount);
 
   return (
     <article className="group flex h-full flex-col overflow-hidden rounded-xl border border-[#E2E8F0] bg-white transition-all duration-200 hover:-translate-y-0.5 hover:shadow-lg">
@@ -78,11 +86,23 @@ export function ProductCard({ product, onAddToCart, onQuickOrder }: ProductCardP
 
         <div className="mt-auto pt-5">
           <div className="flex items-baseline justify-between border-t border-[#EDF1F7] pt-4">
-            <div>
-              <span className="font-display text-lg font-bold tabular-nums text-[#0B1B33]">
-                {formatRupiah(product.price)}
-              </span>
-              <span className="ml-1.5 text-xs text-[#52607A]">/ {product.unit}</span>
+            <div className="min-w-0">
+              {pricing.hasDiscount && (
+                <div className="mb-0.5 flex flex-wrap items-center gap-2 text-xs tabular-nums">
+                  <span className="text-[#64748B] line-through">
+                    {formatRupiah(pricing.originalUnit)}
+                  </span>
+                  <span className="font-semibold text-[#B91C1C]">
+                    -{pricing.discountPercent}%
+                  </span>
+                </div>
+              )}
+              <div className="flex flex-wrap items-baseline">
+                <span className="font-display text-lg font-bold tabular-nums text-[#0B1B33]">
+                  {formatRupiah(pricing.finalUnit)}
+                </span>
+                <span className="ml-1.5 text-xs text-[#52607A]">/ {product.unit}</span>
+              </div>
             </div>
           </div>
 

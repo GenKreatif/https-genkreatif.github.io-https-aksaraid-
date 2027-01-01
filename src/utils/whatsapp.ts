@@ -1,4 +1,5 @@
 import type { CartItem, CustomerOrderInfo, Product, StoreSettings } from '../types';
+import { computeOrderTotals } from './discount';
 
 export const BANNER_IMAGE_PATH = `${import.meta.env.BASE_URL}assets/aistudio/WhatsApp_Image_2026-12-31_at_08.12.19_25d381e0.jpeg`;
 
@@ -51,7 +52,7 @@ export function buildWhatsAppOrderMessage(params: {
   orderCode: string;
 }): string {
   const { settings, items, customer, orderCode } = params;
-  const total = items.reduce((sum, item) => sum + item.product.price * item.quantity, 0);
+  const priced = computeOrderTotals(items, settings.discount);
 
   const lines: string[] = [
     settings.greetingText || `Halo ${settings.storeName}, saya ingin memesan layanan berikut:`,
@@ -61,20 +62,30 @@ export function buildWhatsAppOrderMessage(params: {
     '*Rincian Pesanan:*',
   ];
 
-  items.forEach((item, index) => {
-    const subtotal = item.product.price * item.quantity;
+  priced.lines.forEach((line, index) => {
+    const unitLabel =
+      line.finalUnit < line.originalUnit
+        ? `~${formatRupiah(line.originalUnit)}~ ${formatRupiah(line.finalUnit)}`
+        : formatRupiah(line.finalUnit);
     lines.push(
-      `${index + 1}. *${item.product.name}*`,
-      `   Qty: ${item.quantity} x ${formatRupiah(item.product.price)} = ${formatRupiah(subtotal)}`
+      `${index + 1}. *${line.product.name}*`,
+      `   Qty: ${line.quantity} x ${unitLabel} = ${formatRupiah(line.finalSubtotal)}`
     );
-    if (item.note.trim()) {
-      lines.push(`   Catatan: ${item.note.trim()}`);
+    if (line.note.trim()) {
+      lines.push(`   Catatan: ${line.note.trim()}`);
     }
   });
 
+  lines.push('────────────────────────');
+  if (priced.discountAmount > 0) {
+    lines.push(
+      `Subtotal Normal: ${formatRupiah(priced.subtotal)}`,
+      `Diskon (${priced.discountLabel || 'Promo'}): -${formatRupiah(priced.discountAmount)}`
+    );
+  }
+
   lines.push(
-    '────────────────────────',
-    `*Total Estimasi: ${formatRupiah(total)}*`,
+    `*Total Estimasi: ${formatRupiah(priced.total)}*`,
     '',
     '*Data Pemesan:*',
     `• Nama: ${customer.name.trim() || '-'}`,

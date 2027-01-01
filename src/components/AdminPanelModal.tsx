@@ -17,6 +17,7 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
+  Tag,
   Trash2,
   Upload,
   X,
@@ -30,6 +31,7 @@ import type {
   OrderStatus,
   Product,
   SavedOrder,
+  StoreDiscount,
   StorefrontPayload,
   StoreSettings,
 } from '../types';
@@ -37,11 +39,9 @@ import {
   confirmAllQueuedOrders,
   createCategory,
   createEventItem,
-  createPortfolioItem,
   createProduct,
   deleteCategory,
   deleteEventItem,
-  deletePortfolioItem,
   deleteProduct,
   deleteProductReview,
   exportStoreBackup,
@@ -65,6 +65,12 @@ import {
   uploadEventMedia,
 } from '../utils/api';
 import { isStaticModeEnv } from '../utils/staticStore';
+import {
+  DEFAULT_STORE_DISCOUNT,
+  getProductPricing,
+  sanitizeProductDiscountPercent,
+  sanitizeStoreDiscount,
+} from '../utils/discount';
 import { extractFriendlyError } from '../utils/errors';
 import { processUploadedImage } from '../utils/imageUpload';
 import {
@@ -92,8 +98,8 @@ interface AdminPanelModalProps {
 type AdminTab =
   | 'products'
   | 'events'
+  | 'discounts'
   | 'categories'
-  | 'portfolio'
   | 'content'
   | 'reviews'
   | 'orders'
@@ -135,6 +141,7 @@ interface ProductDraft {
   artwork: ArtworkVariant;
   imageUrl: string;
   highlight: string;
+  discountPercent: string;
   inStock: boolean;
 }
 
@@ -152,6 +159,7 @@ function emptyDraft(defaultCategory: string): ProductDraft {
     artwork: 'editing',
     imageUrl: '',
     highlight: '',
+    discountPercent: '',
     inStock: true,
   };
 }
@@ -171,6 +179,7 @@ function productToDraft(p: Product): ProductDraft {
     artwork: p.artwork,
     imageUrl: p.imageUrl ?? '',
     highlight: p.highlight ?? '',
+    discountPercent: p.discountPercent ? String(p.discountPercent) : '',
     inStock: p.inStock,
   };
 }
@@ -199,15 +208,6 @@ export function AdminPanelModal({
 
   // Categories state
   const [newCategoryName, setNewCategoryName] = useState('');
-
-  // Portfolio state
-  const [portoTitle, setPortoTitle] = useState('');
-  const [portoCategory, setPortoCategory] = useState(store.categories[0] || 'Karya');
-  const [portoSummary, setPortoSummary] = useState('');
-  const [portoResult, setPortoResult] = useState('');
-  const [portoArtwork, setPortoArtwork] = useState<ArtworkVariant>('editing');
-  const [portoImage, setPortoImage] = useState('');
-  const portoImageRef = useRef<HTMLInputElement | null>(null);
 
   // FAQ & Legal CMS state
   const [faqsDraft, setFaqsDraft] = useState<FaqItem[]>(store.faqs);
@@ -250,8 +250,13 @@ export function AdminPanelModal({
   } | null>(null);
   const eventFileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Settings state
+  // Settings & Discount state
   const [settingsDraft, setSettingsDraft] = useState<StoreSettings>(store.settings);
+  const [discountDraft, setDiscountDraft] = useState<StoreDiscount>(() =>
+    store.settings.discount
+      ? { ...DEFAULT_STORE_DISCOUNT, ...store.settings.discount }
+      : { ...DEFAULT_STORE_DISCOUNT }
+  );
 
   // File refs
   const importInputRef = useRef<HTMLInputElement | null>(null);
@@ -261,6 +266,11 @@ export function AdminPanelModal({
 
   useEffect(() => {
     setSettingsDraft(store.settings);
+    setDiscountDraft(
+      store.settings.discount
+        ? { ...DEFAULT_STORE_DISCOUNT, ...store.settings.discount }
+        : { ...DEFAULT_STORE_DISCOUNT }
+    );
   }, [store.settings]);
 
   useEffect(() => {
@@ -469,6 +479,9 @@ export function AdminPanelModal({
         ? { imageUrl: normalizeExternalImageUrl(editingDraft.imageUrl) }
         : {}),
       ...(editingDraft.highlight.trim() ? { highlight: editingDraft.highlight.trim() } : {}),
+      ...(sanitizeProductDiscountPercent(editingDraft.discountPercent) !== undefined
+        ? { discountPercent: sanitizeProductDiscountPercent(editingDraft.discountPercent) }
+        : {}),
       inStock: editingDraft.inStock,
     };
 
@@ -550,50 +563,6 @@ export function AdminPanelModal({
       showNotice('ok', `Kategori "${cat}" dihapus.`);
     } catch (err: unknown) {
       showNotice('err', extractFriendlyError(err, 'Gagal menghapus kategori.'));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleAddPortfolio = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!token || !portoTitle.trim() || !portoSummary.trim()) {
-      showNotice('err', 'Judul dan ringkasan portofolio wajib diisi.');
-      return;
-    }
-    setBusy(true);
-    try {
-      const next = await createPortfolioItem(token, {
-        title: portoTitle.trim(),
-        category: portoCategory.trim() || store.categories[0] || 'Karya',
-        summary: portoSummary.trim(),
-        resultNote: portoResult.trim(),
-        artwork: portoArtwork,
-        ...(portoImage ? { imageUrl: portoImage } : {}),
-      });
-      onStoreChange(next);
-      setPortoTitle('');
-      setPortoSummary('');
-      setPortoResult('');
-      setPortoImage('');
-      if (portoImageRef.current) portoImageRef.current.value = '';
-      showNotice('ok', 'Item portofolio berhasil ditambahkan.');
-    } catch (err: unknown) {
-      showNotice('err', extractFriendlyError(err, 'Gagal menambah portofolio.'));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleDeletePortfolio = async (id: string) => {
-    if (!token) return;
-    setBusy(true);
-    try {
-      const next = await deletePortfolioItem(token, id);
-      onStoreChange(next);
-      showNotice('ok', 'Item portofolio dihapus.');
-    } catch (err: unknown) {
-      showNotice('err', extractFriendlyError(err, 'Gagal menghapus portofolio.'));
     } finally {
       setBusy(false);
     }
@@ -843,11 +812,42 @@ export function AdminPanelModal({
       const next = await updateStoreSettings(token, {
         ...settingsDraft,
         whatsappNumber: sanitizePhone(settingsDraft.whatsappNumber),
+        discount: sanitizeStoreDiscount(store.settings.discount),
       });
       onStoreChange(next);
       showNotice('ok', 'Pengaturan toko, kontak resmi & WhatsApp tersimpan.');
     } catch (err: unknown) {
       showNotice('err', extractFriendlyError(err, 'Gagal menyimpan pengaturan.'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSaveDiscount = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!token) return;
+    const normalized = sanitizeStoreDiscount(discountDraft);
+    if (discountDraft.enabled && normalized.value <= 0) {
+      showNotice('err', 'Masukkan nilai diskon lebih dari 0.');
+      return;
+    }
+    setBusy(true);
+    try {
+      const next = await updateStoreSettings(token, {
+        ...store.settings,
+        whatsappNumber: sanitizePhone(store.settings.whatsappNumber),
+        discount: normalized,
+      });
+      onStoreChange(next);
+      setDiscountDraft(normalized);
+      showNotice(
+        'ok',
+        normalized.enabled
+          ? `Diskon "${normalized.label || 'Promo Toko'}" aktif dan langsung tampil di katalog.`
+          : 'Diskon promo toko disimpan (saat ini nonaktif).'
+      );
+    } catch (err: unknown) {
+      showNotice('err', extractFriendlyError(err, 'Gagal menyimpan pengaturan diskon.'));
     } finally {
       setBusy(false);
     }
@@ -1054,8 +1054,15 @@ export function AdminPanelModal({
                             ? `Event (${store.events?.length})`
                             : 'Event',
                     },
+                    {
+                      id: 'discounts',
+                      label: store.settings.discount?.enabled
+                        ? store.settings.discount.type === 'percent'
+                          ? `Diskon (${store.settings.discount.value}%)`
+                          : 'Diskon (Aktif)'
+                        : 'Diskon',
+                    },
                     { id: 'categories', label: 'Kategori' },
-                    { id: 'portfolio', label: `Portofolio (${store.portfolio.length})` },
                     { id: 'content', label: 'FAQ & Legal' },
                     { id: 'reviews', label: 'Ulasan' },
                     {
@@ -1192,7 +1199,23 @@ export function AdminPanelModal({
                                 {item.category}
                               </td>
                               <td className="px-4 py-3 text-right font-semibold tabular-nums text-[#0B1B33] whitespace-nowrap">
-                                {formatRupiah(item.price)}
+                                {(() => {
+                                  const pr = getProductPricing(item, store.settings.discount);
+                                  if (!pr.hasDiscount) return formatRupiah(item.price);
+                                  return (
+                                    <div className="leading-tight">
+                                      <p className="text-[11px] font-normal text-[#94A3B8] line-through">
+                                        {formatRupiah(pr.originalUnit)}
+                                      </p>
+                                      <p className="text-[#0B1B33]">
+                                        {formatRupiah(pr.finalUnit)}{' '}
+                                        <span className="text-[11px] font-bold text-[#B91C1C]">
+                                          -{pr.discountPercent}%
+                                        </span>
+                                      </p>
+                                    </div>
+                                  );
+                                })()}
                               </td>
                               <td className="px-4 py-3 whitespace-nowrap text-xs font-medium">
                                 <span className={item.inStock ? 'text-[#15803D]' : 'text-[#B91C1C]'}>
@@ -1458,7 +1481,7 @@ export function AdminPanelModal({
                     )}
                   </div>
 
-                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
                     <label className="block text-sm">
                       <span className="font-medium text-[#0B1B33]">Label Sorotan</span>
                       <input
@@ -1469,6 +1492,23 @@ export function AdminPanelModal({
                         }
                         placeholder="Terlaris / Baru / Promo"
                         className="mt-1 w-full rounded-lg border border-[#CBD5E1] px-3 py-2 text-sm text-[#0B1B33] focus:border-[#0B1B33] focus:outline-none"
+                      />
+                    </label>
+                    <label className="block text-sm">
+                      <span className="font-medium text-[#0B1B33]">Diskon Produk (%)</span>
+                      <input
+                        type="number"
+                        min="0"
+                        max="90"
+                        step="0.5"
+                        value={editingDraft.discountPercent}
+                        onChange={(e) =>
+                          setEditingDraft((d) =>
+                            d ? { ...d, discountPercent: e.target.value } : d
+                          )
+                        }
+                        placeholder="Kosong = ikut promo toko"
+                        className="mt-1 w-full rounded-lg border border-[#CBD5E1] px-3 py-2 text-sm tabular-nums text-[#0B1B33] focus:border-[#0B1B33] focus:outline-none"
                       />
                     </label>
                     <label className="flex items-center gap-2.5 pt-6 text-sm font-medium text-[#0B1B33] cursor-pointer">
@@ -1585,116 +1625,6 @@ export function AdminPanelModal({
                           disabled={busy || store.categories.length <= 1}
                           onClick={() => void handleRemoveCategory(cat)}
                           className="inline-flex items-center gap-1 text-xs font-medium text-[#991B1B] hover:underline disabled:opacity-40 cursor-pointer"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                          <span>Hapus</span>
-                        </button>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-
-              {/* TAB: PORTFOLIO */}
-              {activeTab === 'portfolio' && (
-                <div className="space-y-6">
-                  <form
-                    onSubmit={handleAddPortfolio}
-                    className="space-y-3 rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-4"
-                  >
-                    <h3 className="font-display text-sm font-bold text-[#0B1B33]">
-                      Tambah Contoh Karya / Portofolio
-                    </h3>
-                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                      <input
-                        type="text"
-                        value={portoTitle}
-                        onChange={(e) => setPortoTitle(e.target.value)}
-                        placeholder="Judul karya (misal: Editing Skripsi 120 Hal)"
-                        className="rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-sm text-[#0B1B33]"
-                      />
-                      <input
-                        type="text"
-                        value={portoCategory}
-                        onChange={(e) => setPortoCategory(e.target.value)}
-                        placeholder="Kategori"
-                        className="rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-sm text-[#0B1B33]"
-                      />
-                    </div>
-                    <textarea
-                      rows={2}
-                      value={portoSummary}
-                      onChange={(e) => setPortoSummary(e.target.value)}
-                      placeholder="Ringkasan singkat pekerjaan yang dilakukan..."
-                      className="w-full resize-none rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-sm text-[#0B1B33]"
-                    />
-                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                      <input
-                        type="text"
-                        value={portoResult}
-                        onChange={(e) => setPortoResult(e.target.value)}
-                        placeholder="Hasil (misal: Selesai 2 hari)"
-                        className="rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-sm text-[#0B1B33]"
-                      />
-                      <select
-                        value={portoArtwork}
-                        onChange={(e) => setPortoArtwork(e.target.value as ArtworkVariant)}
-                        className="rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-sm text-[#0B1B33]"
-                      >
-                        {ARTWORK_OPTIONS.map((o) => (
-                          <option key={o.value} value={o.value}>
-                            Ilustrasi: {o.label}
-                          </option>
-                        ))}
-                      </select>
-                      <div className="flex items-center gap-2">
-                        <input
-                          ref={portoImageRef}
-                          type="file"
-                          accept="image/png,image/jpeg,image/webp,image/gif"
-                          className="hidden"
-                          onChange={(e) =>
-                            readValidatedImage(e.target.files?.[0], (url) => setPortoImage(url))
-                          }
-                        />
-                        <button
-                          type="button"
-                          onClick={() => portoImageRef.current?.click()}
-                          className="inline-flex min-h-9 flex-1 items-center justify-center gap-1.5 rounded-lg border border-[#CBD5E1] bg-white px-3 py-1.5 text-xs font-medium text-[#0B1B33] hover:bg-[#F1F5F9] cursor-pointer"
-                        >
-                          <ImagePlus className="h-3.5 w-3.5" />
-                          <span>{portoImage ? 'Foto Dipilih' : 'Unggah Foto'}</span>
-                        </button>
-                      </div>
-                    </div>
-                    <button
-                      type="submit"
-                      disabled={busy}
-                      className="inline-flex min-h-9 items-center gap-1.5 rounded-lg bg-[#071A36] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0C2850] cursor-pointer"
-                    >
-                      <Plus className="h-3.5 w-3.5" />
-                      <span>Tambahkan Portofolio</span>
-                    </button>
-                  </form>
-
-                  <ul className="divide-y divide-[#E2E8F0] rounded-xl border border-[#E2E8F0]">
-                    {store.portfolio.map((item) => (
-                      <li
-                        key={item.id}
-                        className="flex items-center justify-between gap-4 px-4 py-3 text-sm"
-                      >
-                        <div className="min-w-0">
-                          <p className="truncate font-semibold text-[#0B1B33]">{item.title}</p>
-                          <p className="truncate text-xs text-[#52607A]">
-                            {item.category}
-                            {item.resultNote ? ` · ${item.resultNote}` : ''}
-                          </p>
-                        </div>
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() => void handleDeletePortfolio(item.id)}
-                          className="inline-flex shrink-0 items-center gap-1 text-xs font-medium text-[#991B1B] hover:underline cursor-pointer"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                           <span>Hapus</span>
@@ -2478,6 +2408,14 @@ export function AdminPanelModal({
                                     <span className="tabular-nums">{formatRupiah(it.subtotal)}</span>
                                   </li>
                                 ))}
+                                {(order.discountAmount ?? 0) > 0 && (
+                                  <li className="flex justify-between gap-4 pt-1 font-medium text-[#B91C1C]">
+                                    <span>Diskon ({order.discountLabel || 'Promo'})</span>
+                                    <span className="tabular-nums">
+                                      -{formatRupiah(order.discountAmount ?? 0)}
+                                    </span>
+                                  </li>
+                                )}
                               </ul>
                             </li>
                           );
@@ -2487,6 +2425,193 @@ export function AdminPanelModal({
                   </div>
                 );
               })()}
+
+              {/* TAB: CUSTOM DISCOUNT */}
+              {activeTab === 'discounts' && (
+                <form onSubmit={handleSaveDiscount} className="max-w-2xl space-y-5">
+                  <div className="rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] p-5 space-y-4">
+                    <div className="flex items-start gap-3">
+                      <Tag className="mt-0.5 h-5 w-5 shrink-0 text-[#B91C1C]" aria-hidden="true" />
+                      <div>
+                        <h3 className="font-display text-base font-bold text-[#0B1B33]">
+                          Diskon Custom Toko
+                        </h3>
+                        <p className="mt-0.5 text-xs leading-relaxed text-[#4E5E77]">
+                          Atur promo diskon persentase (%) atau potongan nominal (Rp) yang otomatis
+                          dihitung server pada katalog, keranjang, dan pesan WhatsApp. Untuk diskon
+                          khusus satu produk saja, atur kolom <strong>Diskon Produk (%)</strong> di
+                          menu <strong>Produk</strong>.
+                        </p>
+                      </div>
+                    </div>
+
+                    <label className="flex items-center gap-2.5 rounded-lg border border-[#E2E8F0] bg-white px-3.5 py-2.5 text-sm font-medium text-[#0B1B33] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={discountDraft.enabled}
+                        onChange={(e) =>
+                          setDiscountDraft((d) => ({ ...d, enabled: e.target.checked }))
+                        }
+                        className="h-4 w-4 rounded border-[#CBD5E1]"
+                      />
+                      <span>Aktifkan Diskon Promo di Toko</span>
+                    </label>
+
+                    <label className="block text-sm">
+                      <span className="font-medium text-[#0B1B33]">Nama Promo / Label Diskon</span>
+                      <input
+                        type="text"
+                        value={discountDraft.label}
+                        onChange={(e) =>
+                          setDiscountDraft((d) => ({ ...d, label: e.target.value }))
+                        }
+                        placeholder="Contoh: Diskon Tahun Baru 2027"
+                        className="mt-1 w-full rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-sm text-[#0B1B33] focus:border-[#0B1B33] focus:outline-none"
+                      />
+                    </label>
+
+                    <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                      <label className="block text-sm">
+                        <span className="font-medium text-[#0B1B33]">Jenis Diskon</span>
+                        <select
+                          value={discountDraft.type}
+                          onChange={(e) =>
+                            setDiscountDraft((d) => ({
+                              ...d,
+                              type: e.target.value === 'fixed' ? 'fixed' : 'percent',
+                            }))
+                          }
+                          className="mt-1 w-full rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-sm text-[#0B1B33] focus:border-[#0B1B33] focus:outline-none"
+                        >
+                          <option value="percent">Persen (%)</option>
+                          <option value="fixed">Potongan Nominal (Rp)</option>
+                        </select>
+                      </label>
+
+                      <label className="block text-sm">
+                        <span className="font-medium text-[#0B1B33]">
+                          {discountDraft.type === 'percent'
+                            ? 'Nilai Persen (1 – 90%)'
+                            : 'Nilai Potongan (Rp)'}
+                        </span>
+                        <input
+                          type="number"
+                          min="0"
+                          max={discountDraft.type === 'percent' ? 90 : 100000000}
+                          step={discountDraft.type === 'percent' ? '0.5' : '500'}
+                          value={discountDraft.value}
+                          onChange={(e) =>
+                            setDiscountDraft((d) => ({
+                              ...d,
+                              value: Number(e.target.value) || 0,
+                            }))
+                          }
+                          className="mt-1 w-full rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-sm tabular-nums text-[#0B1B33] focus:border-[#0B1B33] focus:outline-none"
+                        />
+                      </label>
+                    </div>
+
+                    <label className="block text-sm">
+                      <span className="font-medium text-[#0B1B33]">
+                        Catatan / Periode Promo (Opsional)
+                      </span>
+                      <input
+                        type="text"
+                        value={discountDraft.note ?? ''}
+                        onChange={(e) =>
+                          setDiscountDraft((d) => ({ ...d, note: e.target.value }))
+                        }
+                        placeholder="Contoh: Periode Promo: 1 – 31 Januari 2027"
+                        className="mt-1 w-full rounded-lg border border-[#CBD5E1] bg-white px-3 py-2 text-sm text-[#0B1B33] focus:border-[#0B1B33] focus:outline-none"
+                      />
+                    </label>
+
+                    {/* Live example preview */}
+                    {(() => {
+                      const preview = sanitizeStoreDiscount(discountDraft);
+                      const samplePrice = 35000;
+                      const discountCut = !preview.enabled
+                        ? 0
+                        : preview.type === 'percent'
+                          ? Math.round(samplePrice * (preview.value / 100))
+                          : Math.min(samplePrice, Math.round(preview.value));
+                      const finalSample = Math.max(0, samplePrice - discountCut);
+                      return (
+                        <div className="rounded-lg border border-[#DCE3EE] bg-white px-4 py-3 text-xs text-[#334155]">
+                          <p className="font-semibold text-[#0B1B33]">
+                            Simulasi pada layanan {formatRupiah(samplePrice)}:
+                          </p>
+                          <p className="mt-1 tabular-nums">
+                            {preview.enabled && discountCut > 0 ? (
+                              <>
+                                Harga normal{' '}
+                                <span className="line-through text-[#64748B]">
+                                  {formatRupiah(samplePrice)}
+                                </span>{' '}
+                                → Hemat{' '}
+                                <strong className="text-[#B91C1C]">
+                                  -{formatRupiah(discountCut)}
+                                </strong>{' '}
+                                → Harga akhir{' '}
+                                <strong className="text-[#15803D]">
+                                  {formatRupiah(finalSample)}
+                                </strong>
+                              </>
+                            ) : (
+                              <span>Diskon nonaktif — harga tampil normal ({formatRupiah(samplePrice)}).</span>
+                            )}
+                          </p>
+                        </div>
+                      );
+                    })()}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-3">
+                    <button
+                      type="submit"
+                      disabled={busy}
+                      className="inline-flex min-h-10 items-center gap-2 rounded-lg bg-[#071A36] px-5 py-2 text-sm font-semibold text-white hover:bg-[#0C2850] disabled:opacity-60 cursor-pointer"
+                    >
+                      <Check className="h-4 w-4 text-[#F2C450]" />
+                      <span>{busy ? 'Menyimpan...' : 'Simpan Diskon'}</span>
+                    </button>
+                    {store.settings.discount?.enabled && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={async () => {
+                          if (!token) return;
+                          setBusy(true);
+                          try {
+                            const disabled = sanitizeStoreDiscount({
+                              ...discountDraft,
+                              enabled: false,
+                            });
+                            const next = await updateStoreSettings(token, {
+                              ...store.settings,
+                              whatsappNumber: sanitizePhone(store.settings.whatsappNumber),
+                              discount: disabled,
+                            });
+                            onStoreChange(next);
+                            setDiscountDraft(disabled);
+                            showNotice('ok', 'Promo diskon toko berhasil dinonaktifkan.');
+                          } catch (err: unknown) {
+                            showNotice(
+                              'err',
+                              extractFriendlyError(err, 'Gagal menonaktifkan diskon.')
+                            );
+                          } finally {
+                            setBusy(false);
+                          }
+                        }}
+                        className="inline-flex min-h-10 items-center rounded-lg border border-[#CBD5E1] px-4 py-2 text-sm font-medium text-[#52607A] hover:text-[#0B1B33] cursor-pointer"
+                      >
+                        Matikan Promo
+                      </button>
+                    )}
+                  </div>
+                </form>
+              )}
 
               {/* TAB: SETTINGS & OFFICIAL CONTACT */}
               {activeTab === 'settings' && (
@@ -2689,7 +2814,7 @@ export function AdminPanelModal({
                       Cadangkan & Pulihkan Seluruh Data Website
                     </h3>
                     <p className="text-sm leading-relaxed text-[#4E5E77]">
-                      Ekspor katalog, portofolio, FAQ, kebijakan resmi, dan ulasan ke file JSON.
+                      Ekspor katalog, event, FAQ, kebijakan resmi, dan ulasan ke file JSON.
                       Password admin serta kontak pelanggan tetap aman terpisah.
                     </p>
                     <div className="flex flex-wrap items-center gap-3 pt-1">

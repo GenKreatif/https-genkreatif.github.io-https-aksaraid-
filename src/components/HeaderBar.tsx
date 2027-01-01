@@ -56,12 +56,6 @@ export function HeaderBar({
           >
             Katalog
           </a>
-          <a
-            href="#portofolio"
-            className="hover:text-[#F2C450] transition-colors whitespace-nowrap shrink-0"
-          >
-            Portofolio
-          </a>
           <button
             type="button"
             onClick={onOpenMyOrders}

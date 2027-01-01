@@ -1,4 +1,11 @@
-import type { FaqItem, LegalDocs, PortfolioItem, Product, StoreSettings } from '../types';
+import type {
+  EventItem,
+  FaqItem,
+  LegalDocs,
+  PortfolioItem,
+  Product,
+  StoreSettings,
+} from '../types';
 
 export const DEFAULT_SETTINGS: StoreSettings = {
   storeName: 'AKSARA.ID',
@@ -11,9 +18,16 @@ export const DEFAULT_SETTINGS: StoreSettings = {
     'Pilih paket layanan atau produk digital dari katalog di bawah. Rincian pesanan dan estimasi harga otomatis tersusun rapi menjadi pesan WhatsApp siap kirim.',
   email: 'agusstnrider@gmail.com',
   address: 'Indonesia (Layanan Jarak Jauh & Konsultasi Online)',
-  instagram: 'https://instagram.com/aksara.id',
-  tiktok: 'https://tiktok.com/@aksara.id',
+  instagram: 'https://www.instagram.com/agussastraaa?fqnt=MTUwNnQ4N3lzMmZ6dw==',
+  tiktok: 'https://www.tiktok.com/@aksaraid69?_r=1&_t=ZS-9ChrZbxgfl2',
   requireReviewApproval: false,
+  discount: {
+    enabled: true,
+    label: 'Diskon Tahun Baru 2027',
+    type: 'percent',
+    value: 5,
+    note: 'Periode Promo: 1 – 31 Januari 2027',
+  },
 };
 
 export const DEFAULT_CATEGORIES: string[] = [
@@ -22,11 +36,25 @@ export const DEFAULT_CATEGORIES: string[] = [
   'Bisnis & Karir',
   'Template Digital',
   'Business',
-  'Tugas Sekolag',
   'Tugas Sekolah',
 ];
 
 export const CATEGORIES: string[] = ['Semua', ...DEFAULT_CATEGORIES];
+
+export const DEFAULT_EVENTS: EventItem[] = [
+  {
+    id: 'evt-tahun-baru-2027',
+    title: 'Selamat Tahun Baru 2027 — Diskon Spesial 5%',
+    caption:
+      'Awali tahun baru dengan lebih produktif bersama AKSARA.ID! Nikmati Diskon Spesial 5% untuk semua layanan selama periode 1 – 31 Januari 2027.',
+    mediaType: 'image',
+    mediaUrl: '/assets/aistudio/WhatsApp_Image_2027-01-01_at_16.32.59_d075fbf2.jpeg',
+    ctaLabel: 'Pesan Sekarang',
+    ctaUrl: '#katalog',
+    active: true,
+    createdAt: '1 Jan 2027, 16.33',
+  },
+];
 
 export const DEFAULT_PORTFOLIO: PortfolioItem[] = [
   {
@@ -102,6 +130,108 @@ export const DEFAULT_LEGAL: LegalDocs = {
 
 export const INITIAL_PRODUCTS: Product[] = [
   {
+    id: 'jasa-ilustrasi-custom',
+    name: 'Jasa Ilustrasi Custom',
+    category: 'Kreatif & Desain',
+    price: 45000,
+    unit: 'mulai (menyesuaikan)',
+    turnaround: '3–7 hari',
+    revisions: 'Sesuai kesepakatan',
+    shortDescription:
+      'Menerima ilustrasi untuk buku cerita anak, cover perangkat pembelajaran, design banner media pembelajaran, hingga character sheet. Biaya menyesuaikan jenis, kuantitas, dan tingkat kerumitan.',
+    fullDescription:
+      'Butuh ilustrator untuk perangkat pembelajaran atau project kreatif kamu? Kami melayani ilustrasi custom dengan gaya hangat dan ekspresif.\n\nLayanan yang tersedia:\n1. Buku cerita anak\n2. Cover perangkat pembelajaran\n3. Design banner media pembelajaran\n4. Character sheet\n\n*Biaya mulai dari Rp45.000 dan bersifat variatif tergantung jenis, kuantitas, serta tingkat kerumitan proyek. Silakan konsultasikan konsep melalui WhatsApp untuk estimasi harga pasti.',
+    deliverables: [
+      'Buku cerita anak (ilustrasi custom sesuai alur cerita)',
+      'Cover perangkat pembelajaran (modul, buku ajar, RPP)',
+      'Design banner media pembelajaran',
+      'Character sheet (karakter orisinal siap pakai)',
+      'Biaya menyesuaikan jenis, kuantitas & tingkat kerumitan',
+    ],
+    artwork: 'infographic',
+    imageUrl: '/assets/aistudio/ILIS_756563af.jpeg',
+    highlight: 'Mulai 45K',
+    inStock: true,
+    orderCount: 0,
+    reviews: [],
+  },
+  {
+    id: 'jasa-cv-profesional',
+    name: 'Jasa Pembuatan CV Profesional',
+    category: 'Bisnis & Karir',
+    price: 20000,
+    unit: 'dokumen',
+    turnaround: '1–2 hari',
+    revisions: 'Revisi sesuai kebutuhan',
+    shortDescription:
+      'CV menarik dengan desain modern & profesional agar Anda tampil lebih percaya diri dan membuka lebih banyak peluang karier.',
+    fullDescription:
+      'Layanan pembuatan CV profesional siap pakai untuk fresh graduate maupun berpengalaman. Disusun rapi, modern, mudah dibaca HRD, serta diberikan dalam format PDF & DOCX agar mudah diperbarui kapan saja.',
+    deliverables: [
+      'Desain modern & profesional sesuai bidang karier',
+      'Proses cepat dan rapi siap kirim ke HRD',
+      'Revisi sesuai kebutuhan hingga sesuai',
+      'File siap pakai (PDF & DOCX)',
+    ],
+    artwork: 'cv',
+    imageUrl: '/assets/aistudio/DDDD_d458bed3.jpeg',
+    highlight: 'Terbaru',
+    inStock: true,
+    orderCount: 0,
+    reviews: [],
+  },
+  {
+    id: 'jasa-surat-lamaran-kerja',
+    name: 'Jasa Pembuatan Surat Lamaran Kerja',
+    category: 'Bisnis & Karir',
+    price: 20000,
+    unit: 'dokumen',
+    turnaround: '1–2 hari',
+    revisions: 'Revisi sesuai kebutuhan',
+    shortDescription:
+      'Tulis surat lamaran kerja yang rapi, profesional, dan meyakinkan dengan format siap kirim (PDF & DOCX) untuk meningkatkan peluang diterima.',
+    fullDescription:
+      'Layanan penyusunan surat lamaran kerja formal dengan bahasa yang sopan, meyakinkan, dan sesuai posisi yang dilamar. Lengkap dengan tata letak profesional dalam format PDF & DOCX siap cetak maupun kirim email.',
+    deliverables: [
+      'Format profesional & menarik sesuai posisi tujuan',
+      'Proses cepat siap pakai untuk melamar kerja',
+      'Revisi sesuai kebutuhan hingga sesuai',
+      'File siap pakai (PDF & DOCX)',
+    ],
+    artwork: 'cv',
+    imageUrl: '/assets/aistudio/EE_03e3e4b9.jpeg',
+    highlight: 'Terbaru',
+    inStock: true,
+    orderCount: 0,
+    reviews: [],
+  },
+  {
+    id: 'jasa-video-animasi',
+    name: 'Jasa Pembuatan Video Animasi',
+    category: 'Kreatif & Desain',
+    price: 35000,
+    unit: 'video',
+    turnaround: '2–3 hari',
+    revisions: 'Revisi sesuai kebutuhan',
+    shortDescription:
+      'Pembuatan video animasi pembelajaran & kreatif agar materi menjadi lebih menarik, interaktif, dan mudah dipahami untuk semua jenjang.',
+    fullDescription:
+      'Layanan pembuatan video animasi pembelajaran dan kreatif dengan kualitas visual tinggi, alur cerita menarik, desain memikat, serta narasi yang jelas. Cocok untuk tugas sekolah, guru, materi edukasi, presentasi, maupun promosi.',
+    deliverables: [
+      'Animasi berkualitas tinggi (MP4 HD)',
+      'Cerita menarik & interaktif sesuai materi',
+      'Cocok untuk semua jenjang pendidikan & promosi',
+      'Revisi sesuai kebutuhan',
+      'Proses cepat & profesional',
+    ],
+    artwork: 'slides',
+    imageUrl: '/assets/aistudio/WhatsApp_Image_2027-01-01_at_16.19.23_c9596b47.jpeg',
+    highlight: 'Terbaru',
+    inStock: true,
+    orderCount: 0,
+    reviews: [],
+  },
+  {
     id: 'prod-myazxkjc-e6m9',
     name: 'RPP dan Modul Ajar',
     category: 'Akademik',
@@ -176,7 +306,7 @@ export const INITIAL_PRODUCTS: Product[] = [
   {
     id: 'proposal-company-profile',
     name: 'PPT Biasa',
-    category: 'Tugas Sekolag',
+    category: 'Akademik',
     price: 15000,
     unit: 'dokumen',
     turnaround: '3–5 hari',
